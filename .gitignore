@@ -1,1 +1,8 @@
-*.DS_Store
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.env
+.env.*
+.DS_Store
+regenic/
