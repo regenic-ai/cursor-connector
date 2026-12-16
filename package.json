@@ -39,8 +39,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "Show a model dropdown on the Cursor connector install form.",
-      "zh": "Cursor 连接器安装表单使用模型下拉选择。"
+      "en": "The default model is chosen from the current Cursor model list.",
+      "zh": "默认模型从 Cursor 当前的模型列表里选择。"
     },
     "purpose": "tools",
     "connectionMode": "any",

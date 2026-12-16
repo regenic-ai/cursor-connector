@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.3] - 2026-12-16
+
+安装表单用下拉选择默认模型，选项与 Cursor 设置里当前模型系列对齐。
+
 ## [0.1.2] - 2026-12-15
 
 安装包带上 `@regenic/connector-contract` 和 `@regenic/plugin-host`。市场安装不再把它们留在 peer 里，驱动可以加载。
