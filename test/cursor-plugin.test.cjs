@@ -127,7 +127,7 @@ describe("cursorAgentDriver", () => {
       },
       delete: (_service, account) => { secrets.delete(account); },
     });
-    const created = cursorAgentDriver.install({
+    const created = await cursorAgentDriver.install({
       id: "cursor-1",
       org_id: "local-owner",
       config: { runtime: "local", api_key: "cursor_secret", token: "should-not-store" },
@@ -144,11 +144,11 @@ describe("cursorAgentDriver", () => {
     setCursorSecretStoreForTests();
   });
 
-  it("refuses to install until a key is pasted or CURSOR_API_KEY is set", () => {
+  it("refuses to install until a key is pasted or CURSOR_API_KEY is set", async () => {
     const previous = process.env.CURSOR_API_KEY;
     delete process.env.CURSOR_API_KEY;
     try {
-      assert.throws(
+      await assert.rejects(
         () => cursorAgentDriver.install({
           id: "cursor-2",
           org_id: "local-owner",
@@ -163,11 +163,34 @@ describe("cursorAgentDriver", () => {
     }
   });
 
-  it("installs from CURSOR_API_KEY when the form leaves the key empty", () => {
+  it("keeps a key already stored for this installation when the form leaves it empty", async () => {
+    const previous = process.env.CURSOR_API_KEY;
+    delete process.env.CURSOR_API_KEY;
+    setCursorSecretStoreForTests({
+      read: async (_service, account) => account === "cursor-kept" ? "stored-key" : undefined,
+    });
+    try {
+      const created = await cursorAgentDriver.install({
+        id: "cursor-kept",
+        org_id: "local-owner",
+        config: { model: "composer-2.5", cwd: "/tmp/work" },
+        now: "2026-08-21T00:00:00.000Z",
+      });
+      assert.equal(created.credentials_ref, "keychain:regenic-cursor:cursor-kept");
+      assert.equal(created.config.cwd, "/tmp/work");
+      assert.equal(JSON.stringify(created).includes("stored-key"), false);
+    } finally {
+      setCursorSecretStoreForTests();
+      if (previous === undefined) delete process.env.CURSOR_API_KEY;
+      else process.env.CURSOR_API_KEY = previous;
+    }
+  });
+
+  it("installs from CURSOR_API_KEY when the form leaves the key empty", async () => {
     const previous = process.env.CURSOR_API_KEY;
     process.env.CURSOR_API_KEY = "env-key";
     try {
-      const created = cursorAgentDriver.install({
+      const created = await cursorAgentDriver.install({
         id: "cursor-env",
         org_id: "local-owner",
         config: { model: "composer-2.5" },
@@ -210,7 +233,7 @@ describe("cursorAgentDriver", () => {
     assert.ok(catalog.fields[1].options.some((item) => item.value === "composer-2.5"));
     assert.ok(catalog.fields[1].options.some((item) => item.value === "grok-4.6"));
     assert.ok(catalog.fields[1].options.some((item) => item.value === "muse-wonder-1.0"));
-    assert.equal(catalog.prerequisites[0].required, true);
+    assert.equal(catalog.prerequisites[0].required, false);
     assert.equal(catalog.fields.some((field) => field.key === "runtime"), false);
     assert.equal(catalog.fields.some((field) => field.key === "agent_id"), false);
     assert.equal(catalog.setup_steps[0].href, "https://cursor.com/dashboard");

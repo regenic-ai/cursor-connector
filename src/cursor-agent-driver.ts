@@ -47,11 +47,14 @@ export const cursorAgentDriver: ChannelDriver = {
   agent_source: true,
   connector_protocol: CONNECTOR_PROTOCOL,
 
-  install(input): NewConnectorInstallation {
+  async install(input): Promise<NewConnectorInstallation> {
     const config = cursorInstallConfig(input.config);
     const pasted = configString(input.config, "api_key");
     const fromEnv = process.env[CURSOR_API_KEY_ENV]?.trim() ?? "";
-    if (!pasted && !fromEnv) {
+    // A later save sends the form without the key. The key already stored for
+    // this installation still counts; the process env is not required.
+    const stored = !pasted && !fromEnv ? await readCursorApiKey(input.id) : undefined;
+    if (!pasted && !fromEnv && !stored) {
       throw new ChannelDriverError(
         "missing_credentials",
         "Cursor API key is missing. Paste it when installing, or set CURSOR_API_KEY.",
@@ -73,7 +76,7 @@ export const cursorAgentDriver: ChannelDriver = {
       connector_type: "cursor-agent",
       status: "enabled",
       config,
-      credentials_ref: pasted
+      credentials_ref: pasted || stored
         ? cursorKeychainRef(input.id)
         : envCredentialsRef(CURSOR_API_KEY_ENV),
       created_at: input.now,
@@ -253,7 +256,7 @@ export const cursorAgentDriver: ChannelDriver = {
           kind: "env" as const,
           key: CURSOR_API_KEY_ENV,
           label: "prereq.apiKey",
-          required: true,
+          required: false,
           hint: "prereq.apiKey.hint",
         },
       ],
