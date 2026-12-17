@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.5] - 2026-12-17
+
+`@regenic/connector-contract` 和 `@regenic/plugin-host` 改由内核提供。安装包不再自带这两份模块。
+
 ## [0.1.4] - 2026-12-17
 
 已保存的 API key 可以继续保存设置。环境变量 `CURSOR_API_KEY` 不再挡住设置页。

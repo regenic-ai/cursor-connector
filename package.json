@@ -1,6 +1,6 @@
 {
   "name": "@regenicapi/cursor-connector",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "MIT",
   "repository": {
@@ -39,8 +39,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "A saved API key is enough to update the connection. The process does not also need CURSOR_API_KEY.",
-      "zh": "已经保存的 API key 就可以改连接配置，进程里不必再有 CURSOR_API_KEY。"
+      "en": "Uses the connector contract provided by the kernel. The package no longer ships its own copy.",
+      "zh": "改用内核提供的连接器契约，安装包不再自带这份模块。"
     },
     "purpose": "tools",
     "connectionMode": "any",
