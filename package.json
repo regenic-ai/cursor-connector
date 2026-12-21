@@ -2,7 +2,7 @@
   "name": "@regenicapi/cursor-connector",
   "version": "0.1.5",
   "description": "Open a local Cursor agent from the Regenic inbox.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/regenic-ai/cursor-connector.git"
