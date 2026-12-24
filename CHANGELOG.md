@@ -1,8 +1,12 @@
 # Changelog
 
+## [0.1.6] - 2026-12-24
+
+仓库改用 MIT + NO CLAUDE 许可证。安装包带上这份许可证文本。
+
 ## [0.1.5] - 2026-12-17
 
-`@regenic/connector-contract` 和 `@regenic/plugin-host` 改由内核提供。安装包不再自带这两份模块。
+改用 Regenic 内核自带的 `@regenic/connector-contract` 和 `@regenic/plugin-host`，不再把这两份打进安装包。
 
 ## [0.1.4] - 2026-12-17
 

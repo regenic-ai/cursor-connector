@@ -1,6 +1,6 @@
 {
   "name": "@regenicapi/cursor-connector",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -39,8 +39,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "Uses the connector contract provided by the kernel. The package no longer ships its own copy.",
-      "zh": "改用内核提供的连接器契约，安装包不再自带这份模块。"
+      "en": "Ships the MIT + NO CLAUDE license with the package.",
+      "zh": "安装包带上 MIT + NO CLAUDE 许可证。"
     },
     "purpose": "tools",
     "connectionMode": "any",
