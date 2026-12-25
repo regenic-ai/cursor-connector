@@ -88,6 +88,15 @@ export class CursorAgentPollConnector {
             { operation: "revise" },
           )
         : []),
+      ...journal.keep
+        .filter((message) =>
+          !freshIds.has(message.id)
+          && classifyCursorRecord(message)?.record_type === "activity")
+        .flatMap((message) =>
+          this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
+            operation: "revise",
+          }),
+        ),
       ...journal.drop.map((message) => this.tombstoneRecord(message, agent, now)),
       ...this.statusRecords(agent),
     ];

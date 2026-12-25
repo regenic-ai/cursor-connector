@@ -11,6 +11,13 @@ import {
   prependCursorPendingSend,
 } from "./cursor-pending-sends";
 import { ensureCursorSdkPlatformBinaries } from "./cursor-sdk-binaries";
+import {
+  clearCursorAgentError,
+  readCursorAgentError,
+  readCursorAgentMcp,
+  rememberCursorAgentError,
+  rememberCursorAgentMcp,
+} from "./cursor-agent-state";
 
 export const DEFAULT_CURSOR_MODEL = "composer-2.5";
 
@@ -50,7 +57,7 @@ export interface CursorLocalSendInput {
 }
 
 export interface CursorLocalCancelInput {
-  apiKey: string;
+  apiKey?: string;
   agentId: string;
   cwd?: string;
 }
@@ -112,6 +119,7 @@ const sdkCursorLocalClient: CursorLocalClient = {
     const agentId = agentIdOf(agent);
     if (input.mcpServers && Object.keys(input.mcpServers).length) {
       agentMcpServers.set(agentId, input.mcpServers);
+      rememberCursorAgentMcp(agentId, input.mcpServers);
     }
     const run = await withCursorAgentLock(agentId, () =>
       sendPrompt(agent, input.text, input.model, agentId, {
@@ -170,7 +178,9 @@ const sdkCursorLocalClient: CursorLocalClient = {
         latestRunId: live?.id ?? info.latestRunId,
         createdAt: info.createdAt ?? cached?.createdAt ?? now,
         updatedAt: live?.status === "ACTIVE" ? now : info.updatedAt ?? cached?.createdAt ?? now,
-        ...(status === "ERROR" && live?.errorText ? { error: live.errorText } : {}),
+        ...(status === "ERROR" && (live?.errorText || info.error || readCursorAgentError(input.agentId))
+          ? { error: live?.errorText || info.error || readCursorAgentError(input.agentId) }
+          : {}),
       };
     });
   },
@@ -220,8 +230,7 @@ const sdkCursorLocalClient: CursorLocalClient = {
       } else {
         const { Agent } = await loadSdk();
         const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
-        const info = await inspectAgent(input.agentId, cwd);
-        const runId = live?.id ?? info.latestRunId;
+        const runId = live?.id ?? await latestLocalRunId(input.agentId, cwd);
         if (!runId || typeof Agent.cancelRun !== "function") {
           throw new CursorApiError("Cursor run cannot be cancelled", 501, "send_failed");
         }
@@ -236,6 +245,7 @@ const sdkCursorLocalClient: CursorLocalClient = {
           live.errorText = "cancelled";
         }
       }
+      rememberCursorAgentError(input.agentId, live?.errorText ?? "cancelled");
     });
   },
 };
@@ -285,7 +295,7 @@ async function resumeLocalAgent(
       apiKey,
       model: cursorModelSelection(model),
       local: { cwd },
-      ...sdkMcpServers(agentMcpServers.get(agentId)),
+      ...sdkMcpServers(mcpServersFor(agentId)),
     }),
   );
 }
@@ -300,10 +310,12 @@ async function inspectAgent(
   createdAt?: string;
   updatedAt?: string;
   latestRunId?: string;
+  error?: string;
 }> {
+  const listed = await inspectLocalRuns(agentId, cwd);
   const { Agent } = await loadSdk();
   if (typeof Agent.get !== "function") {
-    return { status: "IDLE" };
+    return listed ?? { status: "IDLE" };
   }
   try {
     const info = asObject(await Agent.get(agentId, { cwd }));
@@ -312,18 +324,90 @@ async function inspectAgent(
     }
     return {
       name: stringOf(info.name),
-      status: inspectStatus(info),
+      status: listed?.status ?? inspectStatus(info),
       cwd: stringOf(info.cwd),
       createdAt: stampFromEpoch(info.createdAt) ?? stringOf(info.createdAt),
       updatedAt: stampFromEpoch(info.lastModified) ?? stringOf(info.updatedAt),
       latestRunId:
-        stringOf(info.latestRunId)
+        listed?.latestRunId
+        ?? stringOf(info.latestRunId)
         ?? stringOf(info.latest_run_id)
         ?? stringOf(info.runId),
+      error: listed?.error,
     };
   } catch {
-    return { status: "IDLE" };
+    return listed ?? { status: "IDLE" };
   }
+}
+
+async function inspectLocalRuns(
+  agentId: string,
+  cwd: string,
+): Promise<{
+  status: string;
+  latestRunId?: string;
+  error?: string;
+} | undefined> {
+  const latest = await latestLocalRun(agentId, cwd);
+  if (!latest) return undefined;
+  const status = inspectStatus(latest);
+  const error = stringOf(asObject(latest.error).message) ?? stringOf(latest.error);
+  if (error) rememberCursorAgentError(agentId, error);
+  return {
+    status,
+    latestRunId: stringOf(latest.id) ?? stringOf(latest.runId),
+    ...(error ? { error } : {}),
+  };
+}
+
+async function latestLocalRunId(agentId: string, cwd: string): Promise<string | undefined> {
+  const latest = await latestLocalRun(agentId, cwd);
+  return latest ? stringOf(latest.id) ?? stringOf(latest.runId) : undefined;
+}
+
+async function latestLocalRun(
+  agentId: string,
+  cwd: string,
+): Promise<Record<string, unknown> | undefined> {
+  const { Agent } = await loadSdk();
+  if (typeof Agent.listRuns !== "function") return undefined;
+  try {
+    const listed = await Agent.listRuns(agentId, {
+      runtime: "local",
+      limit: 50,
+      ...(cwd ? { cwd } : {}),
+    });
+    const items = Array.isArray(listed)
+      ? listed
+      : Array.isArray(asObject(listed).items)
+        ? asObject(listed).items as unknown[]
+        : [];
+    const runs = items.map((item) => asObject(item));
+    return pickLatestRun(runs);
+  } catch {
+    return undefined;
+  }
+}
+
+function mcpServersFor(agentId: string): CursorLocalCreateInput["mcpServers"] {
+  const live = agentMcpServers.get(agentId);
+  if (live) return live;
+  const stored = readCursorAgentMcp(agentId);
+  if (!stored) return undefined;
+  agentMcpServers.set(agentId, stored);
+  return stored;
+}
+
+export function watchCursorRun(
+  agentId: string,
+  onNotify: () => void,
+): (() => void) | undefined {
+  const run = liveRuns.get(agentId)?.run;
+  const onDidChangeStatus = asObject(run).onDidChangeStatus;
+  if (!run || typeof onDidChangeStatus !== "function") {
+    return undefined;
+  }
+  return onDidChangeStatus.call(run, () => onNotify()) as () => void;
 }
 
 async function listAgentMessages(agentId: string, cwd?: string): Promise<unknown> {
@@ -342,6 +426,7 @@ export type SdkModule = {
     create(input: unknown): Promise<unknown>;
     resume(id: string, input: unknown): Promise<unknown>;
     get?: (id: string, options?: unknown) => Promise<unknown>;
+    listRuns?: (id: string, options?: unknown) => Promise<unknown>;
     cancelRun?: (runId: string, options?: unknown) => Promise<void>;
     messages?: {
       list?: (id: string, options?: unknown) => Promise<unknown>;
@@ -446,19 +531,28 @@ async function sendPrompt(
     cwd: extras?.cwd,
     model,
   };
+  const previous = liveRuns.get(agentId);
   liveRuns.set(agentId, state);
   try {
     const run = await send.call(agent, text, {
       model: cursorModelSelection(model),
+      ...sdkMcpServers(mcpServersFor(agentId)),
     });
     state.id = idOf(run) ?? state.id;
     state.run = run;
     state.finished = pumpRun(run, state);
+    clearCursorAgentError(agentId);
     return run;
   } catch (error) {
+    if (isAgentBusy(error)) {
+      if (previous) liveRuns.set(agentId, previous);
+      else liveRuns.delete(agentId);
+      throw error;
+    }
     state.status = "ERROR";
     state.errorText =
       error instanceof Error ? error.message : "Cursor local run failed";
+    rememberCursorAgentError(agentId, state.errorText);
     throw error;
   }
 }
@@ -548,6 +642,7 @@ async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
     state.status = "ERROR";
     state.errorText =
       error instanceof Error ? error.message : "Cursor local run failed";
+    rememberCursorAgentError(state.agentId, state.errorText);
   }
 }
 
@@ -608,9 +703,11 @@ function applyRunResult(state: LiveRun, result: unknown): void {
   if (status === "error" || status === "cancelled") {
     state.status = "ERROR";
     state.errorText = stringOf(asObject(object.error).message) ?? status;
+    rememberCursorAgentError(state.agentId, state.errorText);
     return;
   }
   state.status = "IDLE";
+  clearCursorAgentError(state.agentId);
 }
 
 export function withLiveAssistant(
@@ -793,6 +890,19 @@ function messageText(object: Record<string, unknown>): string | undefined {
   });
   const joined = parts.join("").trim();
   return joined || undefined;
+}
+
+function pickLatestRun(runs: Record<string, unknown>[]): Record<string, unknown> | undefined {
+  const active = runs.find((run) => inspectStatus(run) === "ACTIVE");
+  if (active) return active;
+  return [...runs].sort((left, right) => runStamp(right) - runStamp(left))[0];
+}
+
+function runStamp(run: Record<string, unknown>): number {
+  const created = run.createdAt;
+  if (typeof created === "number" && Number.isFinite(created)) return created;
+  const turn = run.turnNumber;
+  return typeof turn === "number" && Number.isFinite(turn) ? turn : 0;
 }
 
 function inspectStatus(info: Record<string, unknown>): string {

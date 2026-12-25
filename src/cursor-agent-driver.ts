@@ -30,6 +30,7 @@ import {
   CURSOR_MODEL_OPTIONS,
   cursorLocalClient,
   DEFAULT_CURSOR_MODEL,
+  watchCursorRun,
   type CursorLocalClient,
 } from "./cursor-local-client";
 import { CURSOR_SOURCE } from "./cursor-agent-poll-connector";
@@ -211,6 +212,10 @@ export const cursorAgentDriver: ChannelDriver = {
 
   outboundId(thread: ConversationThread, receipt: DeliveryReceipt) {
     return `${thread.target}:out:${receipt.rpc_id ?? randomUUID()}`;
+  },
+
+  waitThread(_installation, thread, _host, _env, onNotify) {
+    return watchCursorRun(thread.target, onNotify);
   },
 
   locales() {

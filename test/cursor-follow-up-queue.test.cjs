@@ -7,6 +7,7 @@ const {
   setCursorSdkModuleForTests,
 } = require("../dist/cursor-local-client");
 const { setCursorAgentCwdMapForTests } = require("../dist/cursor-local-cwd");
+const { setCursorAgentStateForTests } = require("../dist/cursor-agent-state");
 const {
   enqueueCursorPendingSend,
   listCursorPendingSends,
@@ -14,6 +15,7 @@ const {
 } = require("../dist/cursor-pending-sends");
 
 const AGENT_ID = "agent-00000000-0000-4000-8000-000000000099";
+setCursorAgentStateForTests({});
 
 function fakeSdk(options = {}) {
   const sends = [];
@@ -80,12 +82,17 @@ async function eventually(check, timeoutMs = 1000) {
 }
 
 describe("cursor follow-up queue", () => {
+  const { beforeEach } = require("node:test");
+  beforeEach(() => {
+    setCursorAgentStateForTests({});
+  });
   afterEach(() => {
     setCursorSdkModuleForTests();
     setCursorLocalClientForTests();
     resetCursorLocalClientStateForTests();
     setCursorPendingSendsForTests();
     setCursorAgentCwdMapForTests();
+    setCursorAgentStateForTests({});
   });
 
   it("queues a follow-up when inspect says ACTIVE and does not resume or send", async () => {
@@ -133,6 +140,13 @@ describe("cursor follow-up queue", () => {
       ["do not force"],
     );
     assert.equal(receipt.id.length > 0, true);
+    const agent = await cursorLocalClient().getAgent({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      cwd: "/tmp/ws",
+    });
+    assert.equal(agent.status, "IDLE");
+    assert.equal(agent.error, undefined);
   });
 
   it("does not flush on getAgent; flushPending starts only one queued follow-up", async () => {

@@ -95,6 +95,7 @@ describe("cursorTaskExecutor", () => {
               url: "http://127.0.0.1:9/mcp",
               run_id: "run-1",
               run_token: "tok-1",
+              agent_key: "agent-key-1",
             },
           },
         },
@@ -115,10 +116,108 @@ describe("cursorTaskExecutor", () => {
       globalThis.fetch = priorFetch;
     }
     assert.equal(spawned[0].cwd, "/tmp/work-context/w1");
-    assert.equal(spawned[0].mcp_servers["regenic-context"].headers.Authorization, "Bearer tok-1");
+    assert.equal(spawned[0].mcp_servers["regenic-context"].headers.Authorization, "Bearer agent-key-1");
     assert.match(spawned[0].text, /Client tools \(ask_user, send_message\)/);
     assert.match(spawned[0].text, /Use only the regenic-context tools for recurring work/);
+    assert.match(spawned[0].text, /run_id "run-1"/);
     assert.equal(sent.length, 0);
+  });
+
+  it("attaches MCP for an assistant run that brings its own context", async () => {
+    const spawned = [];
+    const priorFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: true,
+      async json() {
+        return { result: { tools: [{ name: "send_message" }] } };
+      },
+    });
+    try {
+      await cursorTaskExecutor.start(
+        {
+          mode: "interactive",
+          work_item: {
+            id: "w1",
+            thread_id: "system:app:1",
+            record_class: "utterance",
+            thread_facet: "chat",
+          },
+          recipe: { id: "r1", executor_type: "cursor", executor_config: {} },
+          evidence_text: "帮我回一下",
+          conversation: {
+            current_line: "user: 帮我回一下",
+            own_context: true,
+            task: { thread_id: "system:app:1", title: "回一下" },
+            access: {
+              url: "http://127.0.0.1:9/mcp",
+              run_id: "run-2",
+              run_token: "tok-2",
+              agent_key: "agent-key-1",
+            },
+          },
+        },
+        ctx({
+          writeWorkFiles: async () => ({ cwd: "/tmp/unused" }),
+          sysoutSupportsMcp: async () => true,
+          sysoutCreateWithTask: async () => true,
+          spawnSysout: async (options) => {
+            spawned.push(options);
+            return { source: "cursor", target: "agent-1" };
+          },
+        }),
+      );
+    } finally {
+      globalThis.fetch = priorFetch;
+    }
+    assert.equal(spawned[0].mcp_servers["regenic-context"].headers.Authorization, "Bearer agent-key-1");
+    assert.match(spawned[0].text, /Client tools \(send_message\)/);
+    assert.match(spawned[0].text, /run_id "run-2"/);
+  });
+
+  it("keeps the session agent key on continue and names the new run", async () => {
+    const sent = [];
+    const priorFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: true,
+      async json() {
+        return { result: { tools: [{ name: "send_message" }] } };
+      },
+    });
+    try {
+      await cursorTaskExecutor.start(
+        {
+          mode: "interactive",
+          continue_thread_id: "cursor:agent-1",
+          work_item: {
+            id: "w1",
+            thread_id: "system:app:1",
+            record_class: "utterance",
+            thread_facet: "chat",
+          },
+          recipe: { id: "r1", executor_type: "cursor", executor_config: {} },
+          evidence_text: "继续",
+          conversation: {
+            own_context: true,
+            task: { thread_id: "system:app:1" },
+            access: {
+              url: "http://127.0.0.1:9/mcp",
+              run_id: "run-3",
+              run_token: "tok-3",
+              agent_key: "agent-key-1",
+            },
+          },
+        },
+        ctx({
+          sysoutSupportsMcp: async () => true,
+          writeStdin: async (_thread, text) => {
+            sent.push(text);
+          },
+        }),
+      );
+    } finally {
+      globalThis.fetch = priorFetch;
+    }
+    assert.match(sent[0], /run_id "run-3"/);
   });
 
   it("composes the task instruction ahead of the work evidence", () => {
@@ -153,7 +252,7 @@ describe("cursorTaskExecutor", () => {
     try {
       const handle = await cursorTaskExecutor.cancel(
         { id: "run-1", status: "running", agent_thread_id: "cursor:agent-1" },
-        ctx(),
+        ctx({ env: {} }),
       );
       assert.deepEqual(cancelled, ["agent-1"]);
       assert.equal(handle.status, "cancelled");

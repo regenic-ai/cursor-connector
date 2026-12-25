@@ -8,4 +8,5 @@ export * from "./plugin";
 export * from "./cursor-agent-driver";
 export * from "./cursor-executor";
 export * from "./cursor-context";
+export * from "./cursor-agent-state";
 export * from "./probe";

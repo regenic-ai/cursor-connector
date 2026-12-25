@@ -13,6 +13,7 @@ import {
 import { cursorLocaleTables } from "./locales";
 import {
   cursorClientToolInstruction,
+  cursorContextMcpServers,
   cursorScheduleInstruction,
   cursorScheduleRef,
   listCursorContextTools,
@@ -54,7 +55,7 @@ export const cursorTaskExecutor: TaskExecutor = {
   },
 
   async contextSelfServe(ctx: ExecutorContext) {
-    return Boolean(ctx.writeWorkFiles) && (await ctx.sysoutSupportsMcp?.()) === true;
+    return (await ctx.sysoutSupportsMcp?.()) === true;
   },
 
   locales() {
@@ -74,23 +75,30 @@ export const cursorTaskExecutor: TaskExecutor = {
   },
 
   async start(input: ExecutorStartInput, ctx: ExecutorContext) {
-    const prepared = await prepareLocalAgentStart(input, ctx, { local: true });
     const access = input.conversation?.access;
-    const tools = prepared.self_serve && access
+    const mcpReady = (await ctx.sysoutSupportsMcp?.().catch(() => false)) === true;
+    const selfServe = Boolean(access?.agent_key && input.conversation?.task && mcpReady);
+    const tools = selfServe && access
       ? await listCursorContextTools(access)
       : { names: [], schedule: false, client: false };
+    const prepared = await prepareLocalAgentStart(input, ctx, {
+      local: true,
+      self_serve: selfServe,
+      ...(selfServe && access?.run_id ? { self_serve_fields: { run_id: access.run_id } } : {}),
+    });
     const occurrence = input.mode === "unattended";
     const prompt = [
       input.task_instruction,
-      prepared.self_serve ? cursorScheduleInstruction({
+      selfServe ? cursorScheduleInstruction({
         tools,
+        run_id: access?.run_id,
         occurrence,
         timezone: typeof input.recipe.executor_config?.timezone === "string"
           ? input.recipe.executor_config.timezone
           : undefined,
         schedule_ref: cursorScheduleRef(input.recipe.executor_config as Record<string, unknown> | undefined),
       }) : "",
-      prepared.self_serve ? cursorClientToolInstruction({ tools }) : "",
+      selfServe ? cursorClientToolInstruction({ tools, run_id: access?.run_id }) : "",
     ].filter(Boolean).join("\n\n");
     const stdin = composeCursorStdin({
       prompt,
@@ -106,8 +114,10 @@ export const cursorTaskExecutor: TaskExecutor = {
       };
     }
     const withTask = (await ctx.sysoutCreateWithTask?.()) === true;
+    const mcp = selfServe && access ? cursorContextMcpServers(access) : undefined;
     const thread = await ctx.spawnSysout({
       ...prepared.spawn,
+      ...(mcp ? { mcp_servers: mcp } : {}),
       ...(withTask ? { text: stdin } : {}),
     });
     const sysoutId = `${thread.source}:${thread.target}`;
@@ -211,7 +221,5 @@ async function cursorCancelApiKey(ctx: ExecutorContext): Promise<string> {
     const stored = await readCursorApiKey(ctx.installation_id);
     if (stored) return stored;
   }
-  const fromEnv = ctx.env[CURSOR_API_KEY_ENV]?.trim();
-  if (fromEnv) return fromEnv;
-  throw new Error("Cursor API key is missing. Paste it when installing, or set CURSOR_API_KEY.");
+  return ctx.env[CURSOR_API_KEY_ENV]?.trim() ?? "";
 }

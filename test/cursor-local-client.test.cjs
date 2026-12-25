@@ -162,3 +162,198 @@ describe("mapCursorSdkMessages", () => {
     assert.equal(failed.length, 1);
   });
 });
+
+describe("cursor local client session state", () => {
+  const { afterEach } = require("node:test");
+  const {
+    cursorLocalClient,
+    resetCursorLocalClientStateForTests,
+    setCursorSdkModuleForTests,
+    watchCursorRun,
+  } = require("../dist/cursor-local-client");
+  const { setCursorAgentCwdMapForTests } = require("../dist/cursor-local-cwd");
+  const { setCursorAgentStateForTests } = require("../dist/cursor-agent-state");
+  const { cursorAgentDriver } = require("../dist/cursor-agent-driver");
+  const AGENT_ID = "agent-00000000-0000-4000-8000-000000000077";
+  setCursorAgentStateForTests({});
+  const MCP = {
+    "regenic-context": {
+      url: "http://127.0.0.1:9/mcp",
+      headers: { Authorization: "Bearer agent-key-1" },
+    },
+  };
+
+  afterEach(() => {
+    setCursorSdkModuleForTests();
+    resetCursorLocalClientStateForTests();
+    setCursorAgentCwdMapForTests();
+    setCursorAgentStateForTests({});
+  });
+
+  function fakeSdk(options = {}) {
+    const created = [];
+    const resumed = [];
+    const cancelled = [];
+    const listeners = [];
+    const run = {
+      id: "run-live",
+      status: options.runStatus ?? "running",
+      error: options.runError,
+      async wait() {
+        return { id: "run-live", status: options.waitStatus ?? "finished" };
+      },
+      async *stream() {},
+      async cancel() {
+        cancelled.push("live");
+      },
+      onDidChangeStatus(listener) {
+        listeners.push(listener);
+        return () => {
+          const index = listeners.indexOf(listener);
+          if (index >= 0) listeners.splice(index, 1);
+        };
+      },
+    };
+    const agent = {
+      agentId: AGENT_ID,
+      async send() {
+        return run;
+      },
+    };
+    return {
+      created,
+      resumed,
+      cancelled,
+      listeners,
+      Agent: {
+        async create(input) {
+          created.push(input);
+          return agent;
+        },
+        async resume(id, input) {
+          resumed.push({ id, input });
+          return agent;
+        },
+        async get() {
+          throw new Error("Agent.get is cloud-only");
+        },
+        async listRuns() {
+          return {
+            items: options.runs ?? [{
+              id: "run-stored",
+              status: options.listedStatus ?? "finished",
+              createdAt: 2,
+              ...(options.listedError ? { error: { message: options.listedError } } : {}),
+            }],
+          };
+        },
+        async cancelRun(runId) {
+          cancelled.push(runId);
+        },
+        messages: {
+          async list() {
+            return [];
+          },
+        },
+      },
+    };
+  }
+
+  it("persists session MCP and restores it when the agent is resumed", async () => {
+    const sdk = fakeSdk();
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+      mcpServers: MCP,
+    });
+    resetCursorLocalClientStateForTests();
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "continue",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(
+      sdk.resumed[0].input.mcpServers["regenic-context"].headers.Authorization,
+      "Bearer agent-key-1",
+    );
+  });
+
+  it("cancels a live run without an API key and cancels after restart through listRuns", async () => {
+    const live = fakeSdk();
+    setCursorSdkModuleForTests(live);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+    });
+    await cursorLocalClient().cancel({ agentId: AGENT_ID });
+    assert.deepEqual(live.cancelled, ["live"]);
+
+    resetCursorLocalClientStateForTests();
+    const restarted = fakeSdk({ listedStatus: "running" });
+    setCursorSdkModuleForTests(restarted);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().cancel({ agentId: AGENT_ID, cwd: "/tmp/ws" });
+    assert.deepEqual(restarted.cancelled, ["run-stored"]);
+  });
+
+  it("keeps the native failure detail after the live handle is gone", async () => {
+    const sdk = fakeSdk({
+      waitStatus: "error",
+      listedStatus: "error",
+      listedError: "quota exceeded",
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    resetCursorLocalClientStateForTests();
+    const agent = await cursorLocalClient().getAgent({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      cwd: "/tmp/ws",
+    });
+    assert.equal(agent.status, "ERROR");
+    assert.equal(agent.error, "quota exceeded");
+  });
+
+  it("waits on the live run and falls back to polling when none is live", async () => {
+    const sdk = fakeSdk();
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    assert.equal(
+      cursorAgentDriver.waitThread(
+        { id: "cursor-1" },
+        { source: "cursor", target: AGENT_ID },
+        {},
+        {},
+        () => undefined,
+      ),
+      undefined,
+    );
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+    });
+    const seen = [];
+    const stop = watchCursorRun(AGENT_ID, () => seen.push("changed"));
+    assert.equal(typeof stop, "function");
+    sdk.listeners[0]("finished");
+    assert.deepEqual(seen, ["changed"]);
+    stop();
+  });
+});

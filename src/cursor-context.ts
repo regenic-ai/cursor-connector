@@ -1,4 +1,8 @@
-import type { WorkContextAccess } from "@regenic/connector-contract";
+import {
+  WORK_CONTEXT_MCP_SERVER,
+  type WorkContextAccess,
+  type WorkMcpServer,
+} from "@regenic/connector-contract";
 
 export interface CursorDiscoveredTools {
   names: string[];
@@ -23,18 +27,31 @@ const SCHEDULE_WRITE_TOOLS = new Set([
   "retarget_schedule",
 ]);
 
-/** Live tools/list for the run-bound MCP transport. */
+/** Session MCP uses the agent key, which outlives one run. */
+export function cursorContextMcpServers(
+  access: Pick<WorkContextAccess, "url" | "agent_key">,
+): Record<string, WorkMcpServer> | undefined {
+  if (!access.agent_key) return undefined;
+  return {
+    [WORK_CONTEXT_MCP_SERVER]: {
+      url: access.url,
+      headers: { Authorization: `Bearer ${access.agent_key}` },
+    },
+  };
+}
+
+/** Live tools/list for the current MCP transport. */
 export async function listCursorContextTools(
-  access: Pick<WorkContextAccess, "url" | "run_token">,
+  access: Pick<WorkContextAccess, "url" | "agent_key">,
   fetcher: typeof fetch = fetch,
 ): Promise<CursorDiscoveredTools> {
-  if (!access.run_token) return { names: [], schedule: false, client: false };
+  if (!access.agent_key) return { names: [], schedule: false, client: false };
   try {
     const response = await fetcher(access.url, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${access.run_token}`,
+        authorization: `Bearer ${access.agent_key}`,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
@@ -55,17 +72,22 @@ export async function listCursorContextTools(
 
 export function cursorClientToolInstruction(input: {
   tools: CursorDiscoveredTools;
+  run_id?: string;
 }): string {
   if (!input.tools.client) return "";
   const names = input.tools.names.filter((name) => CLIENT_TOOL_NAMES.has(name));
   return [
     `Client tools (${names.join(", ")}) return {"status":"waiting"} at once.`,
     "End the turn after calling one. The result arrives in the next message; continue from it.",
-  ].join(" ");
+    !input.tools.schedule && input.run_id
+      ? `Pass run_id "${input.run_id}" on every regenic-context call.`
+      : "",
+  ].filter(Boolean).join(" ");
 }
 
 export function cursorScheduleInstruction(input: {
   tools: CursorDiscoveredTools;
+  run_id?: string;
   occurrence?: boolean;
   timezone?: string;
   now?: string;
@@ -79,6 +101,7 @@ export function cursorScheduleInstruction(input: {
   const names = input.occurrence
     ? input.tools.names.filter((name) => !SCHEDULE_WRITE_TOOLS.has(name))
     : input.tools.names;
+  const runId = input.run_id ? `Pass run_id "${input.run_id}" on every regenic-context call.` : "";
   if (input.occurrence) {
     return [
       "This is a scheduled occurrence. Perform the saved instruction once.",
@@ -87,6 +110,7 @@ export function cursorScheduleInstruction(input: {
       `Current time zone: ${zone}.`,
       input.schedule_ref ? `Selected schedule: ${input.schedule_ref}.` : "",
       `Available tools: ${names.join(", ")}.`,
+      runId,
     ].filter(Boolean).join(" ");
   }
   return [
@@ -100,6 +124,7 @@ export function cursorScheduleInstruction(input: {
     `Current time zone: ${zone}.`,
     input.schedule_ref ? `Selected schedule: ${input.schedule_ref}. Use this ref unless the user names another task.` : "",
     `Available tools: ${names.join(", ")}.`,
+    runId,
   ].filter(Boolean).join(" ");
 }
 

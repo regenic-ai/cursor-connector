@@ -345,6 +345,31 @@ describe("CursorAgentPollConnector", () => {
     assert.equal(surface(ended).turn.reason, "quota exceeded");
   });
 
+  it("revises activity when the same tool step later carries a result", async () => {
+    let payload = { type: "glob", args: { pattern: "*" } };
+    const connector = createConnector({
+      async getAgent() {
+        return agent({ status: "ACTIVE", latestRunId: "run-2" });
+      },
+      async getConversation() {
+        return {
+          id: "bc-1",
+          messages: [
+            { id: "msg-1", type: "user_message", text: "Find files" },
+            { id: "msg-2", type: "toolCall", text: "glob", payload },
+          ],
+        };
+      },
+    });
+    const first = await connector.poll(null);
+    assert.equal(first.batch.records[1].type, "activity");
+    payload = { type: "glob", result: ["README.md"] };
+    const second = await connector.poll({ value: "msg-2" });
+    const revised = second.batch.records.find((record) => record.external_id === "bc-1:msg-2");
+    assert.equal(revised.operation, "revise");
+    assert.equal(revised.type, "activity");
+  });
+
   it("keeps local SDK turn ids on the same inbox conversation as the agent", async () => {
     const agentId = "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92";
     const connector = new CursorAgentPollConnector(
