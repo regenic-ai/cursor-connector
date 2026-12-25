@@ -26,6 +26,9 @@ export const cursorLocaleTables = defineLocaleTables({
     "probe.invalid":
       "CURSOR_API_KEY was rejected. Create a new key in Cursor Dashboard → API Keys.",
     "probe.ready": "Cursor API key is valid.",
+    "executor.label": "Cursor",
+    "executor.description":
+      "The shared task instruction goes on stdin ahead of the work evidence.",
   },
   zh: {
     "catalog.title": "Cursor",
@@ -51,5 +54,7 @@ export const cursorLocaleTables = defineLocaleTables({
     "probe.invalid":
       "CURSOR_API_KEY 被拒绝。请在 Cursor Dashboard → API Keys 新建一把。",
     "probe.ready": "Cursor API key 有效。",
+    "executor.label": "Cursor",
+    "executor.description": "共用任务说明写在标准输入里，放在工作证据前面。",
   },
 });

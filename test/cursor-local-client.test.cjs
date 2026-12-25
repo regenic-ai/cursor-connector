@@ -51,21 +51,29 @@ describe("mapCursorSdkMessages", () => {
         },
       },
     ]);
-    assert.deepEqual(mapped, [
-      {
-        id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.user",
-        type: "user_message",
-        text: "hi",
-      },
-      {
-        id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.assistant",
-        type: "assistant_message",
-        text: "你好！有什么我可以帮你的吗？",
-      },
-    ]);
+    assert.deepEqual(
+      mapped.map((item) => ({ id: item.id, type: item.type, text: item.text })),
+      [
+        {
+          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.user",
+          type: "user_message",
+          text: "hi",
+        },
+        {
+          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.step.0",
+          type: "thinkingMessage",
+          text: "The user sent a greeting.",
+        },
+        {
+          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.step.1",
+          type: "assistant_message",
+          text: "你好！有什么我可以帮你的吗？",
+        },
+      ],
+    );
   });
 
-  it("keeps only the final assistantMessage in a turn, not thinking or progress steps", () => {
+  it("keeps thinking, tool calls, and each assistant message in a turn", () => {
     const mapped = mapCursorSdkMessages([
       {
         type: "user",
@@ -94,6 +102,9 @@ describe("mapCursorSdkMessages", () => {
       mapped.map((item) => ({ type: item.type, text: item.text })),
       [
         { type: "user_message", text: "帮我看下本机Regenic代码在哪里" },
+        { type: "thinking", text: "I should inspect the workspace." },
+        { type: "assistant_message", text: "我先确认本机工作区与仓库路径，再快速扫一下项目结构。" },
+        { type: "toolCall", text: "glob" },
         { type: "assistant_message", text: "本机 Regenic 代码在这里：`/Users/bioby/Projects`" },
       ],
     );
@@ -144,5 +155,10 @@ describe("mapCursorSdkMessages", () => {
       { id: "run-1", status: "ACTIVE", assistantText: "Looking now." },
     );
     assert.equal(streaming.length, 1);
+    const failed = withLiveAssistant(
+      [{ id: "u1", type: "user_message", text: "hello" }],
+      { id: "run-1", status: "ERROR", assistantText: "quota exceeded", errorText: "quota exceeded" },
+    );
+    assert.equal(failed.length, 1);
   });
 });

@@ -12,7 +12,7 @@ importers:
         specifier: ^1.2.0
         version: 1.6.0(zod@4.6.7)
       '@regenic/connector-contract':
-        specifier: '>=0.3.0'
+        specifier: '>=0.3.2'
         version: 0.3.0
       '@regenic/plugin-host':
         specifier: '>=0.1.0'

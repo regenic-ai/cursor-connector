@@ -49,6 +49,12 @@ export interface CursorLocalSendInput {
   model?: string;
 }
 
+export interface CursorLocalCancelInput {
+  apiKey: string;
+  agentId: string;
+  cwd?: string;
+}
+
 export interface CursorLocalClient {
   create(input: CursorLocalCreateInput): Promise<{ agentId: string; runId?: string }>;
   send(input: CursorLocalSendInput): Promise<{ id: string }>;
@@ -59,6 +65,7 @@ export interface CursorLocalClient {
     cwd?: string;
   }): Promise<CursorConversation>;
   flushPending?(input: { apiKey: string; agentId: string; cwd?: string }): Promise<void>;
+  cancel?(input: CursorLocalCancelInput): Promise<void>;
 }
 
 let injected: CursorLocalClient | undefined;
@@ -155,13 +162,15 @@ const sdkCursorLocalClient: CursorLocalClient = {
         rememberCursorAgentCwd(input.agentId, info.cwd);
       }
       const now = new Date().toISOString();
+      const status = liveStatus(live) ?? info.status;
       return {
         id: input.agentId,
         name: info.name,
-        status: liveStatus(live) ?? info.status,
+        status,
         latestRunId: live?.id ?? info.latestRunId,
         createdAt: info.createdAt ?? cached?.createdAt ?? now,
         updatedAt: live?.status === "ACTIVE" ? now : info.updatedAt ?? cached?.createdAt ?? now,
+        ...(status === "ERROR" && live?.errorText ? { error: live.errorText } : {}),
       };
     });
   },
@@ -196,9 +205,37 @@ const sdkCursorLocalClient: CursorLocalClient = {
         id: input.agentId,
         messages: withLiveAssistant(
           mapCursorSdkMessages(raw, input.agentId),
-          live?.status === "ACTIVE" ? undefined : live,
+          live?.status === "ACTIVE" || live?.status === "ERROR" ? undefined : live,
         ),
       };
+    });
+  },
+
+  async cancel(input) {
+    return withCursorAgentLock(input.agentId, async () => {
+      const live = liveRuns.get(input.agentId);
+      const handle = live?.run;
+      if (handle && typeof asObject(handle).cancel === "function") {
+        await (asObject(handle).cancel as () => Promise<void>).call(handle);
+      } else {
+        const { Agent } = await loadSdk();
+        const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
+        const info = await inspectAgent(input.agentId, cwd);
+        const runId = live?.id ?? info.latestRunId;
+        if (!runId || typeof Agent.cancelRun !== "function") {
+          throw new CursorApiError("Cursor run cannot be cancelled", 501, "send_failed");
+        }
+        await Agent.cancelRun(runId, {
+          runtime: "local",
+          ...(cwd ? { cwd } : {}),
+        });
+      }
+      if (live) {
+        live.status = "ERROR";
+        if (!live.errorText) {
+          live.errorText = "cancelled";
+        }
+      }
     });
   },
 };
@@ -305,6 +342,7 @@ export type SdkModule = {
     create(input: unknown): Promise<unknown>;
     resume(id: string, input: unknown): Promise<unknown>;
     get?: (id: string, options?: unknown) => Promise<unknown>;
+    cancelRun?: (runId: string, options?: unknown) => Promise<void>;
     messages?: {
       list?: (id: string, options?: unknown) => Promise<unknown>;
     };
@@ -414,14 +452,13 @@ async function sendPrompt(
       model: cursorModelSelection(model),
     });
     state.id = idOf(run) ?? state.id;
+    state.run = run;
     state.finished = pumpRun(run, state);
     return run;
   } catch (error) {
     state.status = "ERROR";
-    if (!state.assistantText.trim()) {
-      state.assistantText =
-        error instanceof Error ? error.message : "Cursor local run failed";
-    }
+    state.errorText =
+      error instanceof Error ? error.message : "Cursor local run failed";
     throw error;
   }
 }
@@ -480,6 +517,8 @@ interface LiveRun {
   agentId: string;
   status: "ACTIVE" | "IDLE" | "ERROR";
   assistantText: string;
+  errorText?: string;
+  run?: unknown;
   finished?: Promise<void>;
   apiKey?: string;
   cwd?: string;
@@ -507,10 +546,8 @@ async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
     void flushAfterPump(state);
   } catch (error) {
     state.status = "ERROR";
-    if (!state.assistantText.trim()) {
-      state.assistantText =
-        error instanceof Error ? error.message : "Cursor local run failed";
-    }
+    state.errorText =
+      error instanceof Error ? error.message : "Cursor local run failed";
   }
 }
 
@@ -570,10 +607,7 @@ function applyRunResult(state: LiveRun, result: unknown): void {
   }
   if (status === "error" || status === "cancelled") {
     state.status = "ERROR";
-    const detail = stringOf(asObject(object.error).message) ?? status;
-    if (!state.assistantText.trim()) {
-      state.assistantText = detail;
-    }
+    state.errorText = stringOf(asObject(object.error).message) ?? status;
     return;
   }
   state.status = "IDLE";
@@ -584,7 +618,7 @@ export function withLiveAssistant(
   live?: LiveRun,
 ): CursorConversation["messages"] {
   const text = live?.assistantText.trim();
-  if (!live || live.status === "ACTIVE" || !text) {
+  if (!live || live.status === "ACTIVE" || live.status === "ERROR" || !text) {
     return messages;
   }
   if (messages.some((message) => message.type === "assistant_message" && message.text === text)) {
@@ -643,20 +677,24 @@ export function mapCursorSdkMessages(
     }
     const text = messageText(object) ?? messageText(nested);
     const type = messageType(object) ?? messageType(nested);
-    if (!text || !type) {
+    const id =
+      stringOf(object.uuid)
+      ?? stringOf(object.id)
+      ?? stringOf(nested.id)
+      ?? `local-${index}`;
+    if (type && text) {
+      return [{ id, type, text }];
+    }
+    const native = stringOf(object.type) ?? stringOf(nested.type) ?? stringOf(object.role);
+    if (!native) {
       return [];
     }
-    return [
-      {
-        id:
-          stringOf(object.uuid)
-          ?? stringOf(object.id)
-          ?? stringOf(nested.id)
-          ?? `local-${index}`,
-        type,
-        text,
-      },
-    ];
+    return [{
+      id,
+      type: native,
+      ...(text ? { text } : { text: native }),
+      payload: object,
+    }];
   });
 }
 
@@ -679,44 +717,48 @@ function mapLocalConversationTurn(
       text: userText,
     });
   }
-  const assistantText = lastAssistantTextFromTurn(turn);
-  if (assistantText) {
-    mapped.push({
-      id: cursorMessageId(base, "assistant"),
-      type: "assistant_message",
-      text: assistantText,
-    });
+  const steps = Array.isArray(turn.steps) ? turn.steps : [];
+  for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
+    const mappedStep = mapTurnStep(steps[stepIndex], cursorMessageId(base, "step", String(stepIndex)));
+    if (mappedStep) {
+      mapped.push(mappedStep);
+    }
   }
   return mapped;
 }
 
-function lastAssistantTextFromTurn(turn: Record<string, unknown>): string | undefined {
-  const steps = Array.isArray(turn.steps) ? turn.steps : [];
-  let last: string | undefined;
-  for (const step of steps) {
-    const text = assistantTextFromStep(step);
-    if (text) {
-      last = text;
+function mapTurnStep(
+  step: unknown,
+  id: string,
+): CursorConversation["messages"][number] | undefined {
+  const block = asObject(step);
+  const type = stringOf(block.type)
+    ?? (block.thinkingMessage || block.thinking ? "thinkingMessage" : undefined)
+    ?? (block.toolCall || block.tool_call ? "toolCall" : undefined)
+    ?? (block.assistantMessage || block.assistant_message ? "assistantMessage" : undefined);
+  if (type === "assistantMessage" || type === "assistant_message" || type === "assistant") {
+    const text = messageText(asObject(block.message))
+      ?? messageText(block)
+      ?? messageText(asObject(block.assistantMessage ?? block.assistant_message));
+    if (!text) {
+      return { id, type: type ?? "assistantMessage", text: type ?? "assistantMessage", payload: block };
     }
+    return { id, type: "assistant_message", text };
   }
-  return last;
+  if (!type) {
+    return { id, type: "unknown", text: "unknown", payload: block };
+  }
+  const text = activityText(block, type);
+  return { id, type, text, payload: block };
 }
 
-function assistantTextFromStep(step: unknown): string | undefined {
-  const block = asObject(step);
-  const type = stringOf(block.type);
-  if (
-    type === "thinking"
-    || type === "thinkingMessage"
-    || type === "toolCall"
-    || type === "tool_call"
-  ) {
-    return undefined;
-  }
-  if (type === "assistantMessage" || type === "assistant_message" || type === "assistant") {
-    return messageText(asObject(block.message)) ?? messageText(block);
-  }
-  return messageText(asObject(block.assistantMessage ?? block.assistant_message));
+function activityText(block: Record<string, unknown>, type: string): string {
+  const nested = asObject(block.message ?? block.thinkingMessage ?? block.thinking ?? block.toolCall ?? block.tool_call);
+  return messageText(nested)
+    ?? messageText(block)
+    ?? stringOf(nested.type)
+    ?? stringOf(nested.name)
+    ?? type;
 }
 
 function messageType(object: Record<string, unknown>): string | undefined {

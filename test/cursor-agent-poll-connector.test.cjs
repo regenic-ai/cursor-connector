@@ -153,7 +153,8 @@ describe("CursorAgentPollConnector", () => {
     assert.equal(report.next_cursor, "msg-2");
   });
 
-  it("drops empty and unknown conversation nodes", () => {
+  it("keeps empty chat nodes out of messages and preserves unknown types as activity", () => {
+    const { classifyCursorRecord } = require("../dist/cursor-agent-poll-connector");
     assert.equal(
       classifyCursorMessage({ id: "x", type: "user_message", text: "  " }),
       undefined,
@@ -162,6 +163,11 @@ describe("CursorAgentPollConnector", () => {
       classifyCursorMessage({ id: "x", type: "tool_call", text: "read" }),
       undefined,
     );
+    const activity = classifyCursorRecord({ id: "x", type: "tool_call", text: "read" });
+    assert.equal(activity.record_type, "activity");
+    assert.equal(activity.purpose, "tool");
+    assert.equal(activity.native_type, "tool_call");
+    assert.equal(activity.text, "read");
   });
 
   it("keeps markdown line breaks so Inbox can render headings and tables", () => {
@@ -242,7 +248,7 @@ describe("CursorAgentPollConnector", () => {
     assert.equal(result.batch.records[1].occurred_at, "2026-08-21T00:06:00.003Z");
   });
 
-  it("keeps one assistant in a progress streak and tombstones the earlier bubbles", async () => {
+  it("keeps each assistant message with its own identity", async () => {
     const connector = createConnector({
       async getAgent() {
         return agent();
@@ -273,8 +279,8 @@ describe("CursorAgentPollConnector", () => {
     ]);
     assert.deepEqual(types, [
       ["create", "bc-1:msg-1"],
+      ["create", "bc-1:msg-2"],
       ["create", "bc-1:msg-3"],
-      ["tombstone", "bc-1:msg-2"],
       ["create", "bc-1:ended.run-1"],
     ]);
     assert.equal(result.next_cursor, "msg-3");
@@ -282,10 +288,10 @@ describe("CursorAgentPollConnector", () => {
     const replay = await connector.poll({ value: "msg-3" });
     assert.equal(replay.batch.records[0].operation, "revise");
     assert.equal(replay.batch.records[0].external_id, "bc-1:msg-3");
-    assert.equal(replay.batch.records[0].occurred_at, "2026-08-21T00:06:00.001Z");
+    assert.equal(replay.batch.records[0].occurred_at, "2026-08-21T00:06:00.002Z");
   });
 
-  it("does not ingest the in-flight assistant while the agent is still working", async () => {
+  it("ingests the in-flight assistant while the turn stays open", async () => {
     const connector = createConnector({
       async getAgent() {
         return agent({ status: "ACTIVE", latestRunId: "run-2" });
@@ -307,11 +313,36 @@ describe("CursorAgentPollConnector", () => {
     });
     const result = await connector.poll({ value: "msg-2" });
     assert.equal(result.batch.records[0].external_id, "bc-1:msg-3");
+    assert.equal(result.batch.records[1].external_id, "bc-1:msg-4");
     assert.equal(
       result.batch.records.find((record) => record.type === "thread_status")?.external_id,
       "bc-1:working.run-2",
     );
-    assert.equal(result.next_cursor, "msg-3");
+    assert.equal(result.next_cursor, "msg-4");
+  });
+
+  it("records tool activity and the native failure detail", async () => {
+    const connector = createConnector({
+      async getAgent() {
+        return agent({ status: "ERROR", error: "quota exceeded" });
+      },
+      async getConversation() {
+        return {
+          id: "bc-1",
+          messages: [
+            { id: "msg-1", type: "user_message", text: "Add a README" },
+            { id: "msg-2", type: "tool_call", text: "glob", payload: { type: "glob" } },
+          ],
+        };
+      },
+    });
+    const result = await connector.poll(null);
+    assert.equal(result.batch.records[1].type, "activity");
+    assert.equal(surface(result.batch.records[1]).purpose, "tool");
+    assert.equal(surface(result.batch.records[1]).native_type, "tool_call");
+    const ended = result.batch.records.find((record) => record.type === "thread_status");
+    assert.equal(surface(ended).turn.ok, false);
+    assert.equal(surface(ended).turn.reason, "quota exceeded");
   });
 
   it("keeps local SDK turn ids on the same inbox conversation as the agent", async () => {

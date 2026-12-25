@@ -6,4 +6,6 @@ export * from "./cursor-local-client";
 export * from "./cursor-pending-sends";
 export * from "./plugin";
 export * from "./cursor-agent-driver";
+export * from "./cursor-executor";
+export * from "./cursor-context";
 export * from "./probe";

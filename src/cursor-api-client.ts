@@ -34,12 +34,15 @@ export interface CursorAgentSummary {
   createdAt?: string;
   updatedAt?: string;
   latestRunId?: string;
+  /** Native failure detail when status is ERROR. */
+  error?: string;
 }
 
 export interface CursorConversationMessage {
   id: string;
   type: string;
   text?: string;
+  payload?: unknown;
 }
 
 export interface CursorConversation {
