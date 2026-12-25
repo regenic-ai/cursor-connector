@@ -11,6 +11,12 @@
     "node": ">=20"
   },
   "private": true,
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "regenic": {
     "plugin": true,
     "catalogOrder": 40,
