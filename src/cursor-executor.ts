@@ -209,13 +209,53 @@ export const cursorTaskExecutor: TaskExecutor = {
     }
     const prompts = await ctx.listPrompts(thread);
     const transcript = await ctx.readTranscript(sysoutId);
+    const agent = await cursorLocalClient().getAgent({
+      apiKey: await cursorCancelApiKey(ctx),
+      agentId: thread.target,
+    }).catch(() => undefined);
+    const progress = agent ? cursorProgress(agent) : undefined;
+    if (agent?.status === "ERROR" && transcript?.turn?.state !== "ended") {
+      const reason = agent.error?.trim() || "error";
+      return {
+        external_run_id: sysoutId,
+        agent_thread_id: sysoutId,
+        status: "failed",
+        request_closed: true,
+        result: { summary: reason, kind: "error", reason },
+        transcript: {
+          kind: "system",
+          text: reason,
+          turn: { state: "ended", ok: false, reason },
+        },
+        ...(progress ? { progress } : {}),
+        ...(prompts.length ? { prompts } : {}),
+      };
+    }
     const handle = handleFromWait(waitFromAbsentee({ prompts, transcript }), {
       external_run_id: sysoutId,
       sysout_id: sysoutId,
     });
-    return prompts.length === 0 ? { ...handle, prompts: undefined } : handle;
+    const observed = prompts.length === 0 ? { ...handle, prompts: undefined } : handle;
+    return progress ? { ...observed, progress } : observed;
   },
 };
+
+function cursorProgress(agent: {
+  lastProgressAt?: string;
+  updatedAt?: string;
+  currentTool?: string;
+  toolStartedAt?: string;
+  ownerAlive?: boolean;
+}) {
+  const last = agent.lastProgressAt ?? agent.updatedAt;
+  if (!last && !agent.currentTool && agent.ownerAlive !== false) return undefined;
+  return {
+    ...(last ? { last_progress_at: last } : {}),
+    ...(agent.currentTool ? { current_tool: agent.currentTool } : {}),
+    ...(agent.toolStartedAt ? { tool_started_at: agent.toolStartedAt } : {}),
+    ...(agent.ownerAlive === false ? { owner_alive: false } : {}),
+  };
+}
 
 async function cursorCancelApiKey(ctx: ExecutorContext): Promise<string> {
   if (ctx.installation_id) {

@@ -203,7 +203,9 @@ export class CursorAgentPollConnector {
           scope_id: this.options.agent_id,
           scope_name: agent.name ?? this.options.agent_name,
           type: "thread_status",
-          text: "Still working.",
+          text: agent.currentTool
+            ? `正在调用 ${agent.currentTool}`
+            : "Still working.",
         }),
       ];
     }

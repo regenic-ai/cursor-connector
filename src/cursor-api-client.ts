@@ -38,6 +38,13 @@ export interface CursorAgentSummary {
   requestId?: string;
   /** Native failure detail when status is ERROR. */
   error?: string;
+  /** Latest real stream event. Polling does not move this. */
+  lastProgressAt?: string;
+  /** Tool call that has started and not completed. */
+  currentTool?: string;
+  toolStartedAt?: string;
+  /** False when the process that owned a RUNNING store row is gone. */
+  ownerAlive?: boolean;
 }
 
 export interface CursorConversationMessage {
