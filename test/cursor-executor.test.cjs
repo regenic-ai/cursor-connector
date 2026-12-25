@@ -262,6 +262,76 @@ describe("cursorTaskExecutor", () => {
     }
   });
 
+  it("reports tool progress and fails a run whose owner process is gone", async () => {
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return {
+          id: "agent-1",
+          status: "ACTIVE",
+          lastProgressAt: "2026-12-25T09:37:38.000Z",
+          currentTool: "search_conversations",
+          toolStartedAt: "2026-12-25T09:37:38.000Z",
+          ownerAlive: true,
+        };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+    });
+    try {
+      const running = await cursorTaskExecutor.status(
+        { id: "run-1", status: "running", agent_thread_id: "cursor:agent-1" },
+        ctx({
+          readTranscript: async () => ({ kind: "system", activity: "working", turn: { state: "open" } }),
+        }),
+      );
+      assert.equal(running.status, "running");
+      assert.equal(running.progress.current_tool, "search_conversations");
+      assert.equal(running.progress.last_progress_at, "2026-12-25T09:37:38.000Z");
+    } finally {
+      setCursorLocalClientForTests();
+    }
+
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return {
+          id: "agent-1",
+          status: "ERROR",
+          error: "执行进程已退出，这一轮没有完成。",
+          ownerAlive: false,
+        };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+    });
+    try {
+      const failed = await cursorTaskExecutor.status(
+        { id: "run-1", status: "running", agent_thread_id: "cursor:agent-1" },
+        ctx({
+          readTranscript: async () => ({ kind: "system", activity: "working", turn: { state: "open" } }),
+        }),
+      );
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.request_closed, true);
+      assert.match(failed.result.reason, /执行进程已退出/);
+    } finally {
+      setCursorLocalClientForTests();
+    }
+  });
+
   it("refuses to cancel a run that has no Cursor session", async () => {
     await assert.rejects(
       () => cursorTaskExecutor.cancel({ id: "run-1", status: "running" }, ctx()),

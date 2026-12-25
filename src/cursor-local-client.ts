@@ -79,8 +79,11 @@ let injected: CursorLocalClient | undefined;
 let sdkModuleOverride: SdkModule | undefined;
 const liveAgents = new Map<string, { agent: Record<string, unknown>; cwd: string; createdAt: string }>();
 const liveRuns = new Map<string, LiveRun>();
+/** Runs this process stopped locally after the SDK cancel did not return. */
+const abandonedRuns = new Map<string, { runId?: string; reason: string }>();
 const agentMcpServers = new Map<string, NonNullable<CursorLocalCreateInput["mcpServers"]>>();
 const agentLocks = new Map<string, Promise<void>>();
+const DEFAULT_CURSOR_CANCEL_MS = 5_000;
 
 export function setCursorLocalClientForTests(client?: CursorLocalClient): void {
   injected = client;
@@ -93,6 +96,7 @@ export function setCursorSdkModuleForTests(sdk?: SdkModule): void {
 export function resetCursorLocalClientStateForTests(): void {
   liveAgents.clear();
   liveRuns.clear();
+  abandonedRuns.clear();
   agentMcpServers.clear();
   agentLocks.clear();
 }
@@ -141,21 +145,34 @@ const sdkCursorLocalClient: CursorLocalClient = {
       }
       const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
       const info = await inspectAgent(input.agentId, cwd);
-      if (isBusyStatus(info.status)) {
+      // A RUNNING row with no live pump is the previous turn the SDK never closed.
+      // Queueing behind it would leave the next message waiting forever.
+      const stuck = abandonedRuns.has(input.agentId)
+        || (isBusyStatus(info.status) && info.ownerAlive === false);
+      if (isBusyStatus(info.status) && !stuck) {
         return enqueueFollowUp(input);
       }
+      if (stuck) {
+        await releaseStuckRun(input.agentId, cwd);
+      }
       try {
-        const agent = await agentFor(input.agentId, input.apiKey, input.cwd, input.model);
-        const run = await sendPrompt(agent, input.text, input.model, input.agentId, {
-          apiKey: input.apiKey,
-          cwd: input.cwd ?? cwd,
-        });
-        return { id: idOf(run) ?? randomUUID() };
+        return await sendOnce(input, cwd);
       } catch (error) {
-        if (isAgentBusy(error)) {
-          return enqueueFollowUp(input);
+        if (!isAgentBusy(error)) throw error;
+        if (!stuck) return enqueueFollowUp(input);
+        await releaseStuckRun(input.agentId, cwd);
+        try {
+          return await sendOnce(input, cwd);
+        } catch (retryError) {
+          if (isAgentBusy(retryError)) {
+            throw new CursorApiError(
+              "Cursor is still busy after reconnect",
+              409,
+              "send_failed",
+            );
+          }
+          throw retryError;
         }
-        throw error;
       }
     });
   },
@@ -170,7 +187,17 @@ const sdkCursorLocalClient: CursorLocalClient = {
         rememberCursorAgentCwd(input.agentId, info.cwd);
       }
       const now = new Date().toISOString();
-      const status = liveStatus(live) ?? info.status;
+      const abandoned = !live ? abandonedRuns.get(input.agentId) : undefined;
+      const orphan = !live && !abandoned && info.status === "ACTIVE" && info.ownerAlive === false;
+      const status = abandoned || orphan ? "ERROR" : liveStatus(live) ?? info.status;
+      const orphanError = "执行进程已退出，这一轮没有完成。";
+      const error = abandoned
+        ? abandoned.reason
+        : orphan
+          ? orphanError
+          : live?.errorText || info.error || readCursorAgentError(input.agentId);
+      if (orphan) rememberCursorAgentError(input.agentId, orphanError);
+      const lastProgressAt = live?.lastProgressAt ?? info.updatedAt;
       return {
         id: input.agentId,
         name: info.name,
@@ -180,10 +207,13 @@ const sdkCursorLocalClient: CursorLocalClient = {
           ? { requestId: live?.requestId || info.requestId }
           : {}),
         createdAt: info.createdAt ?? cached?.createdAt ?? now,
-        updatedAt: live?.status === "ACTIVE" ? now : info.updatedAt ?? cached?.createdAt ?? now,
-        ...(status === "ERROR" && (live?.errorText || info.error || readCursorAgentError(input.agentId))
-          ? { error: live?.errorText || info.error || readCursorAgentError(input.agentId) }
-          : {}),
+        // A live poll is not progress. Keep the last real event time.
+        updatedAt: lastProgressAt ?? cached?.createdAt ?? now,
+        ...(lastProgressAt ? { lastProgressAt } : {}),
+        ...(live?.currentTool ? { currentTool: live.currentTool } : {}),
+        ...(live?.toolStartedAt ? { toolStartedAt: live.toolStartedAt } : {}),
+        ...(orphan || info.ownerAlive === false ? { ownerAlive: false } : live || abandoned ? { ownerAlive: true } : {}),
+        ...(status === "ERROR" && error ? { error } : {}),
       };
     });
   },
@@ -244,28 +274,22 @@ const sdkCursorLocalClient: CursorLocalClient = {
   async cancel(input) {
     return withCursorAgentLock(input.agentId, async () => {
       const live = liveRuns.get(input.agentId);
-      const handle = live?.run;
-      if (handle && typeof asObject(handle).cancel === "function") {
-        await (asObject(handle).cancel as () => Promise<void>).call(handle);
-      } else {
-        const { Agent } = await loadSdk();
-        const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
-        const runId = live?.id ?? await latestLocalRunId(input.agentId, cwd);
-        if (!runId || typeof Agent.cancelRun !== "function") {
-          throw new CursorApiError("Cursor run cannot be cancelled", 501, "send_failed");
-        }
-        await Agent.cancelRun(runId, {
-          runtime: "local",
-          ...(cwd ? { cwd } : {}),
-        });
+      const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
+      let finished = false;
+      try {
+        finished = await cancelSdkRun(input.agentId, cwd, live);
+      } catch (error) {
+        abandonRun(input.agentId, live?.id, "cancelled");
+        await dropCachedAgent(input.agentId);
+        throw error;
       }
-      if (live) {
-        live.status = "ERROR";
-        if (!live.errorText) {
-          live.errorText = "cancelled";
-        }
+      const reason = finished
+        ? live?.errorText || "cancelled"
+        : "执行器取消没有返回，这一轮已停止。";
+      abandonRun(input.agentId, live?.id, reason);
+      if (!finished) {
+        await dropCachedAgent(input.agentId);
       }
-      rememberCursorAgentError(input.agentId, live?.errorText ?? "cancelled");
     });
   },
 };
@@ -332,6 +356,7 @@ async function inspectAgent(
   latestRunId?: string;
   requestId?: string;
   error?: string;
+  ownerAlive?: boolean;
 }> {
   const listed = await inspectLocalRuns(agentId, cwd);
   const { Agent } = await loadSdk();
@@ -356,6 +381,7 @@ async function inspectAgent(
         ?? stringOf(info.runId),
       requestId: listed?.requestId ?? stringOf(info.requestId),
       error: listed?.error,
+      ownerAlive: listed?.ownerAlive,
     };
   } catch {
     return listed ?? { status: "IDLE" };
@@ -370,18 +396,36 @@ async function inspectLocalRuns(
   latestRunId?: string;
   requestId?: string;
   error?: string;
+  ownerAlive?: boolean;
 } | undefined> {
   const latest = await latestLocalRun(agentId, cwd);
   if (!latest) return undefined;
   const status = inspectStatus(latest);
   const error = stringOf(asObject(latest.error).message) ?? stringOf(latest.error);
   if (error) rememberCursorAgentError(agentId, error);
+  const ownerAlive = status === "ACTIVE" ? runOwnerAlive(latest, agentId) : undefined;
   return {
     status,
     latestRunId: stringOf(latest.id) ?? stringOf(latest.runId),
     requestId: stringOf(latest.requestId),
     ...(error ? { error } : {}),
+    ...(ownerAlive === undefined ? {} : { ownerAlive }),
   };
+}
+
+/** A RUNNING row whose owner process is gone cannot still be working. */
+function runOwnerAlive(run: Record<string, unknown>, agentId: string): boolean | undefined {
+  const owner = asObject(run.owner ?? asObject(run.result).owner ?? asObject(run.metadata).localRunOwner);
+  const pid = typeof owner.pid === "number" ? owner.pid : Number(owner.pid);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  // This process is the owner only while the pump is still registered.
+  if (pid === process.pid) return liveRuns.has(agentId);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function latestLocalRunId(agentId: string, cwd: string): Promise<string | undefined> {
@@ -566,7 +610,9 @@ async function sendPrompt(
     apiKey: extras?.apiKey,
     cwd: extras?.cwd,
     model,
+    lastProgressAt: new Date().toISOString(),
   };
+  abandonedRuns.delete(agentId);
   const previous = liveRuns.get(agentId);
   liveRuns.set(agentId, state);
   try {
@@ -660,6 +706,9 @@ interface LiveRun {
   apiKey?: string;
   cwd?: string;
   model?: string;
+  lastProgressAt?: string;
+  currentTool?: string;
+  toolStartedAt?: string;
 }
 
 async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
@@ -804,6 +853,110 @@ export function cursorAssistantTextFromEvent(event: unknown): string | undefined
     return undefined;
   }
   return messageText(asObject(object.message));
+}
+
+function cursorCancelBudgetMs(): number {
+  const value = Number(process.env.CURSOR_CANCEL_BUDGET_MS);
+  if (Number.isFinite(value) && value >= 50) return Math.floor(value);
+  return DEFAULT_CURSOR_CANCEL_MS;
+}
+
+/** Cancel the SDK run, but return when the cancel itself is stuck. */
+async function cancelSdkRun(
+  agentId: string,
+  cwd: string,
+  live: LiveRun | undefined,
+): Promise<boolean> {
+  const handle = live?.run;
+  const work = (async () => {
+    if (handle && typeof asObject(handle).cancel === "function") {
+      await (asObject(handle).cancel as () => Promise<void>).call(handle);
+      return;
+    }
+    const { Agent } = await loadSdk();
+    const runId = live?.id ?? await latestLocalRunId(agentId, cwd);
+    if (!runId || typeof Agent.cancelRun !== "function") {
+      throw new CursorApiError("Cursor run cannot be cancelled", 501, "send_failed");
+    }
+    await Agent.cancelRun(runId, {
+      runtime: "local",
+      ...(cwd ? { cwd } : {}),
+    });
+  })();
+  return finishWithin(work, cursorCancelBudgetMs());
+}
+
+function finishWithin(work: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(false);
+    }, ms);
+    work.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function abandonRun(agentId: string, runId: string | undefined, reason: string): void {
+  const live = liveRuns.get(agentId);
+  if (live) {
+    live.status = "ERROR";
+    live.errorText = reason;
+    live.currentTool = undefined;
+    live.toolStartedAt = undefined;
+    notifyLive(live);
+  }
+  liveRuns.delete(agentId);
+  abandonedRuns.set(agentId, { ...(runId ? { runId } : {}), reason });
+  rememberCursorAgentError(agentId, reason);
+}
+
+/** Drop the cached SDK agent so the next send resumes a new connection. */
+async function dropCachedAgent(agentId: string): Promise<void> {
+  const cached = liveAgents.get(agentId);
+  liveAgents.delete(agentId);
+  if (!cached) return;
+  try {
+    await finishWithin(closeAgent(cached.agent), cursorCancelBudgetMs());
+  } catch {
+    // The next send resumes even if this close is already stuck.
+  }
+}
+
+async function sendOnce(
+  input: CursorLocalSendInput,
+  cwd: string,
+): Promise<{ id: string }> {
+  const agent = await agentFor(input.agentId, input.apiKey, input.cwd, input.model);
+  const run = await sendPrompt(agent, input.text, input.model, input.agentId, {
+    apiKey: input.apiKey,
+    cwd: input.cwd ?? cwd,
+  });
+  return { id: idOf(run) ?? randomUUID() };
+}
+
+async function releaseStuckRun(agentId: string, cwd: string): Promise<void> {
+  const finished = await cancelSdkRun(agentId, cwd, liveRuns.get(agentId)).catch(() => false);
+  abandonRun(
+    agentId,
+    liveRuns.get(agentId)?.id,
+    finished ? "cancelled" : "执行器取消没有返回，这一轮已停止。",
+  );
+  await dropCachedAgent(agentId);
 }
 
 async function closeAgent(agent: Record<string, unknown>): Promise<void> {
@@ -1096,6 +1249,7 @@ function liveAssistantId(
 function applyStreamEvent(state: LiveRun, event: unknown): void {
   const object = asObject(event);
   const type = stringOf(object.type);
+  noteProgress(state, object, type);
   const assistant = cursorAssistantTextFromEvent(event);
   if (assistant) {
     state.assistantText = `${state.assistantText}${assistant}`;
@@ -1126,6 +1280,24 @@ function applyStreamEvent(state: LiveRun, event: unknown): void {
     return;
   }
   state.tools.push(entry);
+}
+
+function noteProgress(state: LiveRun, object: Record<string, unknown>, type: string | undefined): void {
+  const now = new Date().toISOString();
+  state.lastProgressAt = now;
+  if (type !== "tool_call") return;
+  const status = stringOf(object.status);
+  const args = asObject(object.args);
+  const name = stringOf(args.toolName) ?? stringOf(object.name) ?? "tool_call";
+  if (status === "completed" || status === "error" || status === "failed") {
+    if (!state.currentTool || state.currentTool === name) {
+      state.currentTool = undefined;
+      state.toolStartedAt = undefined;
+    }
+    return;
+  }
+  state.currentTool = name;
+  state.toolStartedAt = state.toolStartedAt ?? now;
 }
 
 function notifyLive(state: LiveRun): void {

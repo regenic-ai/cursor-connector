@@ -87,8 +87,10 @@ describe("CursorAgentPollConnector", () => {
     assert.equal(result.batch.records[0].external_id, "bc-1:msg-3");
     const working = result.batch.records.find((record) => record.type === "thread_status");
     assert.equal(working?.external_id, "bc-1:working.run-2");
+    assert.equal(working?.occurred_at, "2026-08-21T00:05:00.000Z");
     assert.equal(surface(working).activity, "working");
     assert.equal(surface(working).turn.synthetic, true);
+    assert.equal(working.content.find((part) => part.role === "body")?.text, "Still working.");
     assert.equal(
       result.batch.records.find((record) => record.operation === "revise")?.external_id,
       "bc-1:msg-2",

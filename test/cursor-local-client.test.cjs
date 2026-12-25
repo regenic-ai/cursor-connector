@@ -254,6 +254,9 @@ describe("cursor local client session state", () => {
       },
       async cancel() {
         cancelled.push("live");
+        if (options.hangCancel) {
+          await new Promise(() => {});
+        }
       },
       onDidChangeStatus(listener) {
         listeners.push(listener);
@@ -460,5 +463,101 @@ describe("cursor local client session state", () => {
         { id: `${AGENT_ID}.0.assistant.0`, type: "assistant_message", text: "Looking now.", request_id: "req-live" },
       ],
     );
+  });
+
+  it("reports the last stream event as progress and marks a dead owner as failed", async () => {
+    const sdk = fakeSdk({
+      hangWait: true,
+      streamImpl: async function* stream() {
+        yield {
+          type: "tool_call",
+          call_id: "call-1",
+          name: "mcp",
+          status: "running",
+          args: { toolName: "search_conversations" },
+        };
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const live = await cursorLocalClient().getAgent({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      cwd: "/tmp/ws",
+    });
+    assert.equal(live.status, "ACTIVE");
+    assert.equal(live.currentTool, "search_conversations");
+    assert.equal(live.updatedAt, live.lastProgressAt);
+    assert.notEqual(live.updatedAt, undefined);
+
+    resetCursorLocalClientStateForTests();
+    const restarted = fakeSdk({
+      listedStatus: "running",
+      runs: [{
+        id: "run-stored",
+        status: "running",
+        createdAt: 2,
+        owner: { pid: 99999999 },
+      }],
+    });
+    setCursorSdkModuleForTests(restarted);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    const orphan = await cursorLocalClient().getAgent({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      cwd: "/tmp/ws",
+    });
+    assert.equal(orphan.status, "ERROR");
+    assert.equal(orphan.ownerAlive, false);
+    assert.match(orphan.error, /执行进程已退出/);
+  });
+
+  it("stops a run when cancel does not return and reconnects on the next send", async () => {
+    const previous = process.env.CURSOR_CANCEL_BUDGET_MS;
+    process.env.CURSOR_CANCEL_BUDGET_MS = "80";
+    const sdk = fakeSdk({ hangWait: true, hangCancel: true });
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    try {
+      await cursorLocalClient().create({
+        apiKey: "key-1",
+        cwd: "/tmp/ws",
+        text: "start",
+      });
+      const started = Date.now();
+      await cursorLocalClient().cancel({ agentId: AGENT_ID });
+      assert.ok(Date.now() - started < 1500);
+      const stopped = await cursorLocalClient().getAgent({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        cwd: "/tmp/ws",
+      });
+      assert.equal(stopped.status, "ERROR");
+      assert.match(stopped.error, /取消没有返回/);
+      await cursorLocalClient().send({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        text: "continue",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(sdk.resumed.length, 1);
+      const resumed = await cursorLocalClient().getAgent({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        cwd: "/tmp/ws",
+      });
+      assert.equal(resumed.status, "ACTIVE");
+    } finally {
+      if (previous === undefined) delete process.env.CURSOR_CANCEL_BUDGET_MS;
+      else process.env.CURSOR_CANCEL_BUDGET_MS = previous;
+    }
   });
 });
