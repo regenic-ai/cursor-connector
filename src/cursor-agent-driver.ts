@@ -30,6 +30,7 @@ import {
   CURSOR_MODEL_OPTIONS,
   cursorLocalClient,
   DEFAULT_CURSOR_MODEL,
+  watchCursorRun,
   type CursorLocalClient,
 } from "./cursor-local-client";
 import { CURSOR_SOURCE } from "./cursor-agent-poll-connector";
@@ -40,6 +41,11 @@ import {
 import { cursorLocaleTables } from "./locales";
 import { cursorAgentPlugin, cursorStreamKey } from "./plugin";
 import { probeCursorCatalog } from "./probe";
+
+/** Local Cursor sessions accept MCP servers on create and send. */
+export function cursorCanAttachMcp(): boolean {
+  return true;
+}
 
 export const cursorAgentDriver: ChannelDriver = {
   connector_type: "cursor-agent",
@@ -102,7 +108,7 @@ export const cursorAgentDriver: ChannelDriver = {
       await_reply: true,
       list_title: "prompt",
       create_with_task: true,
-      create_mcp: true,
+      create_mcp: cursorCanAttachMcp(),
       hold_while_working: true,
     };
   },
@@ -211,6 +217,10 @@ export const cursorAgentDriver: ChannelDriver = {
 
   outboundId(thread: ConversationThread, receipt: DeliveryReceipt) {
     return `${thread.target}:out:${receipt.rpc_id ?? randomUUID()}`;
+  },
+
+  waitThread(_installation, thread, _host, _env, onNotify) {
+    return watchCursorRun(thread.target, onNotify);
   },
 
   locales() {

@@ -1,6 +1,6 @@
 {
   "name": "@regenicapi/cursor-connector",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -39,8 +39,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "Ships the MIT + NO CLAUDE license with the package.",
-      "zh": "安装包带上 MIT + NO CLAUDE 许可证。"
+      "en": "Lets Cursor call client tools, keeps tool and thinking activity, and reports the native failure detail.",
+      "zh": "允许 Cursor 调用客户端工具，保留工具和思考活动，并报告原生失败原因。"
     },
     "purpose": "tools",
     "connectionMode": "any",
@@ -53,6 +53,9 @@
     "contributes": {
       "drivers": [
         "cursorAgentDriver"
+      ],
+      "executors": [
+        "cursorTaskExecutor"
       ]
     }
   },
@@ -77,7 +80,7 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@regenic/connector-contract": ">=0.3.0",
+    "@regenic/connector-contract": ">=0.3.2",
     "@regenic/plugin-host": ">=0.1.0"
   },
   "devDependencies": {

@@ -3,8 +3,11 @@ import {
   INGEST_SCHEMA_VERSION,
   channelRecord,
   type ConnectorCursor,
+  type ContentPart,
   type IngestBatch,
   type IngestRecord,
+  type JsonValue,
+  type MessagePurpose,
   type PollResult,
 } from "@regenic/connector-contract";
 import type {
@@ -61,10 +64,12 @@ export class CursorAgentPollConnector {
     const now = this.now();
     const keepIndex = new Map(journal.keep.map((message, index) => [message.id, index]));
     const lastAssistant = lastAssistantMessage(journal.keep);
+    const latestTurnIds = latestTurnMessageIds(journal.keep);
     const records = [
       ...fresh.flatMap((message) =>
         this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
           journal: repairIds.has(message.id),
+          request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
         }),
       ),
       ...journal.keep
@@ -73,6 +78,7 @@ export class CursorAgentPollConnector {
           this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
             journal: true,
             operation: "revise",
+            request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
           }),
         ),
       ...(lastAssistant
@@ -83,9 +89,22 @@ export class CursorAgentPollConnector {
             agent,
             keepIndex.get(lastAssistant.id) ?? 0,
             now,
-            { operation: "revise" },
+            {
+              operation: "revise",
+              request_id: latestTurnIds.has(lastAssistant.id) ? agent.requestId : undefined,
+            },
           )
         : []),
+      ...journal.keep
+        .filter((message) =>
+          !freshIds.has(message.id)
+          && classifyCursorRecord(message)?.record_type === "activity")
+        .flatMap((message) =>
+          this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
+            operation: "revise",
+            request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
+          }),
+        ),
       ...journal.drop.map((message) => this.tombstoneRecord(message, agent, now)),
       ...this.statusRecords(agent),
     ];
@@ -112,9 +131,9 @@ export class CursorAgentPollConnector {
     agent: CursorAgentSummary,
     index: number,
     now: string,
-    options?: { journal?: boolean; operation?: "create" | "revise" },
+    options?: { journal?: boolean; operation?: "create" | "revise"; request_id?: string },
   ): IngestRecord[] {
-    const mapped = classifyCursorMessage(message);
+    const mapped = classifyCursorRecord(message);
     if (!mapped) {
       return [];
     }
@@ -126,9 +145,14 @@ export class CursorAgentPollConnector {
       occurred_at: messageTime(now, index),
       actor_id: mapped.actor_id,
       actor_label: mapped.actor_label,
+      native_type: mapped.native_type,
+      purpose: mapped.purpose,
+      attrs: mapped.attrs,
+      request_id: options?.request_id ?? message.request_id,
+      ...(mapped.content ? { content: mapped.content } : {}),
       scope_id: this.options.agent_id,
       scope_name: agent.name ?? this.options.agent_name,
-      type: "message",
+      type: mapped.record_type,
       text: mapped.text,
     });
     const stamped = options?.journal ? withJournalMarker(record) : record;
@@ -174,7 +198,8 @@ export class CursorAgentPollConnector {
           actor_id: "assistant",
           actor_label: CURSOR_ACTOR_LABEL,
           activity: "working",
-          turn: { state: "open" },
+          turn: { state: "open", synthetic: true },
+          request_id: agent.requestId,
           scope_id: this.options.agent_id,
           scope_name: agent.name ?? this.options.agent_name,
           type: "thread_status",
@@ -194,7 +219,14 @@ export class CursorAgentPollConnector {
         occurred_at: occurredAt,
         actor_id: "assistant",
         actor_label: CURSOR_ACTOR_LABEL,
-        turn: { state: "ended", ok: agent.status !== "ERROR" },
+        turn: {
+          state: "ended",
+          ok: agent.status !== "ERROR",
+          ...(agent.status === "ERROR"
+            ? { reason: agent.error?.trim() || "error" }
+            : {}),
+        },
+        request_id: agent.requestId,
         scope_id: this.options.agent_id,
         scope_name: agent.name ?? this.options.agent_name,
         type: "thread_status",
@@ -243,20 +275,52 @@ export function classifyCursorMessage(message: CursorConversationMessage): {
   actor_label?: string;
   text: string;
 } | undefined {
-  const text = cursorMessageBody(message.text);
-  if (!text) {
+  const mapped = classifyCursorRecord(message);
+  if (!mapped || mapped.record_type !== "message") {
     return undefined;
   }
-  if (message.type === "user_message") {
+  if (mapped.kind !== "user" && mapped.kind !== "assistant") {
+    return undefined;
+  }
+  return {
+    kind: mapped.kind,
+    direction: mapped.direction,
+    actor_id: mapped.actor_id,
+    actor_label: mapped.actor_label,
+    text: mapped.text,
+  };
+}
+
+export function classifyCursorRecord(message: CursorConversationMessage): {
+  record_type: "message" | "activity";
+  purpose: MessagePurpose;
+  native_type: string;
+  kind: "user" | "assistant" | "system";
+  direction: "outbound" | "inbound";
+  actor_id: string;
+  actor_label?: string;
+  text: string;
+  attrs?: Record<string, JsonValue>;
+  content?: ContentPart[];
+} | undefined {
+  const native = nativeLabel(message.type);
+  const text = cursorMessageBody(message.text);
+  if (message.type === "user_message" && text) {
     return {
+      record_type: "message",
+      purpose: "message",
+      native_type: native,
       kind: "user",
       direction: "outbound",
       actor_id: "user",
       text,
     };
   }
-  if (message.type === "assistant_message") {
+  if (message.type === "assistant_message" && text) {
     return {
+      record_type: "message",
+      purpose: "message",
+      native_type: native,
       kind: "assistant",
       direction: "inbound",
       actor_id: "assistant",
@@ -264,7 +328,21 @@ export function classifyCursorMessage(message: CursorConversationMessage): {
       text,
     };
   }
-  return undefined;
+  if (!message.type) {
+    return undefined;
+  }
+  const purpose: MessagePurpose = isToolType(message.type) ? "tool" : "unknown";
+  return {
+    record_type: "activity",
+    purpose,
+    native_type: native,
+    kind: "system",
+    direction: "inbound",
+    actor_id: "assistant",
+    actor_label: CURSOR_ACTOR_LABEL,
+    text: text ?? native,
+    ...retainedPayload(message.payload ?? { type: message.type, text: message.text }),
+  };
 }
 
 function cursorMessageBody(raw: string | undefined): string | undefined {
@@ -291,29 +369,9 @@ export function cursorConversationJournal(
   drop: CursorConversationMessage[];
   repaired: Set<string>;
 } {
-  const classified = messages.filter((message) => classifyCursorMessage(message));
-  const keep: CursorConversationMessage[] = [];
-  const drop: CursorConversationMessage[] = [];
-  const repaired = new Set<string>();
-  for (const message of classified) {
-    const kind = classifyCursorMessage(message)?.kind;
-    const previous = keep.at(-1);
-    if (
-      kind === "assistant" &&
-      previous &&
-      classifyCursorMessage(previous)?.kind === "assistant"
-    ) {
-      drop.push(previous);
-      keep.pop();
-      repaired.add(message.id);
-    }
-    keep.push(message);
-  }
-  const last = keep.at(-1);
-  if (isWorkingStatus(status) && last && classifyCursorMessage(last)?.kind === "assistant") {
-    keep.pop();
-  }
-  return { classified, keep, drop, repaired };
+  void status;
+  const classified = messages.filter((message) => classifyCursorRecord(message));
+  return { classified, keep: classified, drop: [], repaired: new Set() };
 }
 
 function messagesAfterKeep(
@@ -343,9 +401,19 @@ function lastAssistantMessage(
   return undefined;
 }
 
+function latestTurnMessageIds(messages: CursorConversationMessage[]): Set<string> {
+  let start = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (classifyCursorMessage(messages[index])?.kind === "user") {
+      start = index;
+    }
+  }
+  return new Set(messages.slice(start).map((message) => message.id));
+}
+
 function lastMessageId(messages: CursorConversationMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (classifyCursorMessage(messages[index])) {
+    if (classifyCursorRecord(messages[index])) {
       return messages[index].id;
     }
   }
@@ -379,4 +447,57 @@ function withJournalMarker(record: IngestRecord): IngestRecord {
 
 function isWorkingStatus(status: string | undefined): boolean {
   return status === "ACTIVE" || status === "CREATING";
+}
+
+function isToolType(type: string): boolean {
+  return type === "toolCall" || type === "tool_call" || type === "tool";
+}
+
+function nativeLabel(value: string): string {
+  const trimmed = value.trim();
+  if (!/^[\x21-\x7e]{1,128}$/.test(trimmed)) {
+    return "unknown";
+  }
+  return trimmed;
+}
+
+const SOURCE_PAYLOAD_LIMIT = 8192;
+const SOURCE_ATTACHMENT = "source.json";
+
+function retainedPayload(payload: unknown): {
+  attrs?: Record<string, JsonValue>;
+  content?: ContentPart[];
+} {
+  if (payload === undefined) {
+    return {};
+  }
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(payload);
+  } catch {
+    return { attrs: { payload: { retained: false, reason: "unserializable" } } };
+  }
+  if (!encoded) {
+    return {};
+  }
+  if (encoded.length <= SOURCE_PAYLOAD_LIMIT) {
+    return { attrs: { payload: JSON.parse(encoded) as JsonValue } };
+  }
+  return {
+    attrs: {
+      payload: {
+        retained: false,
+        reason: "truncated",
+        bytes: encoded.length,
+        preview: encoded.slice(0, 1024),
+        content_part: SOURCE_ATTACHMENT,
+      },
+    },
+    content: [{
+      role: "attachment",
+      media_type: "application/json",
+      source_filename: SOURCE_ATTACHMENT,
+      bytes: Buffer.from(encoded, "utf8"),
+    }],
+  };
 }
