@@ -60,12 +60,12 @@ describe("mapCursorSdkMessages", () => {
           text: "hi",
         },
         {
-          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.step.0",
+          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.thinking.0",
           type: "thinkingMessage",
           text: "The user sent a greeting.",
         },
         {
-          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.step.1",
+          id: "agent-90c1d4ef-ad4c-4e48-a6bb-bb9ad3baca92.0.assistant.0",
           type: "assistant_message",
           text: "你好！有什么我可以帮你的吗？",
         },
@@ -99,15 +99,36 @@ describe("mapCursorSdkMessages", () => {
       },
     ]);
     assert.deepEqual(
-      mapped.map((item) => ({ type: item.type, text: item.text })),
+      mapped.map((item) => ({ id: item.id, type: item.type, text: item.text })),
       [
-        { type: "user_message", text: "帮我看下本机Regenic代码在哪里" },
-        { type: "thinking", text: "I should inspect the workspace." },
-        { type: "assistant_message", text: "我先确认本机工作区与仓库路径，再快速扫一下项目结构。" },
-        { type: "toolCall", text: "glob" },
-        { type: "assistant_message", text: "本机 Regenic 代码在这里：`/Users/bioby/Projects`" },
+        { id: "agent-55d724f2-4685-4cc3-891b-1d860f01941d.0.user", type: "user_message", text: "帮我看下本机Regenic代码在哪里" },
+        { id: "agent-55d724f2-4685-4cc3-891b-1d860f01941d.0.thinking.0", type: "thinking", text: "I should inspect the workspace." },
+        { id: "agent-55d724f2-4685-4cc3-891b-1d860f01941d.0.assistant.0", type: "assistant_message", text: "我先确认本机工作区与仓库路径，再快速扫一下项目结构。" },
+        { id: "agent-55d724f2-4685-4cc3-891b-1d860f01941d.0.tool.0", type: "toolCall", text: "glob" },
+        { id: "agent-55d724f2-4685-4cc3-891b-1d860f01941d.0.assistant.1", type: "assistant_message", text: "本机 Regenic 代码在这里：`/Users/bioby/Projects`" },
       ],
     );
+  });
+
+  it("keeps a shell conversation turn as native activity", () => {
+    const mapped = mapCursorSdkMessages([
+      {
+        type: "assistant",
+        uuid: "agent-shell:0",
+        agent_id: "agent-shell",
+        message: {
+          type: "shellConversationTurn",
+          turn: {
+            shellCommand: { command: "ls" },
+            shellOutput: { stdout: "README.md\n", stderr: "", exitCode: 0 },
+          },
+        },
+      },
+    ]);
+    assert.equal(mapped[0].id, "agent-shell:0");
+    assert.equal(mapped[0].type, "shellConversationTurn");
+    assert.equal(mapped[0].text, "ls");
+    assert.equal(mapped[0].payload.message.turn.shellCommand.command, "ls");
   });
 
   it("drops messages that belong to another local agent", () => {
@@ -154,7 +175,8 @@ describe("mapCursorSdkMessages", () => {
       [{ id: "u1", type: "user_message", text: "hello" }],
       { id: "run-1", status: "ACTIVE", assistantText: "Looking now." },
     );
-    assert.equal(streaming.length, 1);
+    assert.equal(streaming[1].type, "assistant_message");
+    assert.equal(streaming[1].text, "Looking now.");
     const failed = withLiveAssistant(
       [{ id: "u1", type: "user_message", text: "hello" }],
       { id: "run-1", status: "ERROR", assistantText: "quota exceeded", errorText: "quota exceeded" },
@@ -183,7 +205,14 @@ describe("cursor local client session state", () => {
     },
   };
 
+  let releaseWait = () => undefined;
+  let releaseConversation = () => undefined;
+
   afterEach(() => {
+    releaseWait();
+    releaseWait = () => undefined;
+    releaseConversation();
+    releaseConversation = () => undefined;
     setCursorSdkModuleForTests();
     resetCursorLocalClientStateForTests();
     setCursorAgentCwdMapForTests();
@@ -195,14 +224,34 @@ describe("cursor local client session state", () => {
     const resumed = [];
     const cancelled = [];
     const listeners = [];
+    let waitGate = Promise.resolve();
+    if (options.hangWait) {
+      waitGate = new Promise((resolve) => {
+        releaseWait = resolve;
+      });
+    }
     const run = {
       id: "run-live",
+      requestId: options.requestId,
       status: options.runStatus ?? "running",
       error: options.runError,
       async wait() {
+        await waitGate;
         return { id: "run-live", status: options.waitStatus ?? "finished" };
       },
-      async *stream() {},
+      async *stream() {
+        if (typeof options.streamImpl === "function") {
+          yield* options.streamImpl();
+        }
+      },
+      async conversation() {
+        if (options.hangConversation) {
+          await new Promise((resolve) => {
+            releaseConversation = resolve;
+          });
+        }
+        return options.conversation ?? [];
+      },
       async cancel() {
         cancelled.push("live");
       },
@@ -243,6 +292,7 @@ describe("cursor local client session state", () => {
               id: "run-stored",
               status: options.listedStatus ?? "finished",
               createdAt: 2,
+              ...(options.requestId ? { requestId: options.requestId } : {}),
               ...(options.listedError ? { error: { message: options.listedError } } : {}),
             }],
           };
@@ -252,7 +302,7 @@ describe("cursor local client session state", () => {
         },
         messages: {
           async list() {
-            return [];
+            return options.messages ?? [];
           },
         },
       },
@@ -355,5 +405,60 @@ describe("cursor local client session state", () => {
     sdk.listeners[0]("finished");
     assert.deepEqual(seen, ["changed"]);
     stop();
+  });
+
+  it("ingests in-flight assistant, thinking, and tools from the live stream", async () => {
+    const sdk = fakeSdk({
+      hangWait: true,
+      hangConversation: true,
+      requestId: "req-live",
+      streamImpl: async function* streamImpl() {
+        yield { type: "thinking", text: "Need the workspace." };
+        yield {
+          type: "tool_call",
+          call_id: "call-1",
+          name: "glob",
+          status: "running",
+          args: { pattern: "*" },
+        };
+        yield {
+          type: "assistant",
+          message: { role: "assistant", content: [{ type: "text", text: "Looking now." }] },
+        };
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    setCursorAgentStateForTests({});
+    await cursorLocalClient().create({
+      apiKey: "key-1",
+      cwd: "/tmp/ws",
+      text: "start",
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const conversation = await Promise.race([
+      cursorLocalClient().getConversation({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        cwd: "/tmp/ws",
+      }),
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("poll waited on run.conversation()")), 500);
+      }),
+    ]);
+    assert.deepEqual(
+      conversation.messages.map((item) => ({
+        id: item.id,
+        type: item.type,
+        text: item.text,
+        request_id: item.request_id,
+      })),
+      [
+        { id: `${AGENT_ID}.0.user`, type: "user_message", text: "start", request_id: "req-live" },
+        { id: `${AGENT_ID}.0.thinking.0`, type: "thinkingMessage", text: "Need the workspace.", request_id: "req-live" },
+        { id: `${AGENT_ID}.0.tool.0`, type: "toolCall", text: "glob", request_id: "req-live" },
+        { id: `${AGENT_ID}.0.assistant.0`, type: "assistant_message", text: "Looking now.", request_id: "req-live" },
+      ],
+    );
   });
 });

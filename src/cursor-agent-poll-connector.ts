@@ -3,6 +3,7 @@ import {
   INGEST_SCHEMA_VERSION,
   channelRecord,
   type ConnectorCursor,
+  type ContentPart,
   type IngestBatch,
   type IngestRecord,
   type JsonValue,
@@ -63,10 +64,12 @@ export class CursorAgentPollConnector {
     const now = this.now();
     const keepIndex = new Map(journal.keep.map((message, index) => [message.id, index]));
     const lastAssistant = lastAssistantMessage(journal.keep);
+    const latestTurnIds = latestTurnMessageIds(journal.keep);
     const records = [
       ...fresh.flatMap((message) =>
         this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
           journal: repairIds.has(message.id),
+          request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
         }),
       ),
       ...journal.keep
@@ -75,6 +78,7 @@ export class CursorAgentPollConnector {
           this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
             journal: true,
             operation: "revise",
+            request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
           }),
         ),
       ...(lastAssistant
@@ -85,7 +89,10 @@ export class CursorAgentPollConnector {
             agent,
             keepIndex.get(lastAssistant.id) ?? 0,
             now,
-            { operation: "revise" },
+            {
+              operation: "revise",
+              request_id: latestTurnIds.has(lastAssistant.id) ? agent.requestId : undefined,
+            },
           )
         : []),
       ...journal.keep
@@ -95,6 +102,7 @@ export class CursorAgentPollConnector {
         .flatMap((message) =>
           this.toMessageRecord(message, agent, keepIndex.get(message.id) ?? 0, now, {
             operation: "revise",
+            request_id: latestTurnIds.has(message.id) ? agent.requestId : undefined,
           }),
         ),
       ...journal.drop.map((message) => this.tombstoneRecord(message, agent, now)),
@@ -123,7 +131,7 @@ export class CursorAgentPollConnector {
     agent: CursorAgentSummary,
     index: number,
     now: string,
-    options?: { journal?: boolean; operation?: "create" | "revise" },
+    options?: { journal?: boolean; operation?: "create" | "revise"; request_id?: string },
   ): IngestRecord[] {
     const mapped = classifyCursorRecord(message);
     if (!mapped) {
@@ -140,6 +148,8 @@ export class CursorAgentPollConnector {
       native_type: mapped.native_type,
       purpose: mapped.purpose,
       attrs: mapped.attrs,
+      request_id: options?.request_id ?? message.request_id,
+      ...(mapped.content ? { content: mapped.content } : {}),
       scope_id: this.options.agent_id,
       scope_name: agent.name ?? this.options.agent_name,
       type: mapped.record_type,
@@ -188,7 +198,8 @@ export class CursorAgentPollConnector {
           actor_id: "assistant",
           actor_label: CURSOR_ACTOR_LABEL,
           activity: "working",
-          turn: { state: "open" },
+          turn: { state: "open", synthetic: true },
+          request_id: agent.requestId,
           scope_id: this.options.agent_id,
           scope_name: agent.name ?? this.options.agent_name,
           type: "thread_status",
@@ -215,6 +226,7 @@ export class CursorAgentPollConnector {
             ? { reason: agent.error?.trim() || "error" }
             : {}),
         },
+        request_id: agent.requestId,
         scope_id: this.options.agent_id,
         scope_name: agent.name ?? this.options.agent_name,
         type: "thread_status",
@@ -289,6 +301,7 @@ export function classifyCursorRecord(message: CursorConversationMessage): {
   actor_label?: string;
   text: string;
   attrs?: Record<string, JsonValue>;
+  content?: ContentPart[];
 } | undefined {
   const native = nativeLabel(message.type);
   const text = cursorMessageBody(message.text);
@@ -328,7 +341,7 @@ export function classifyCursorRecord(message: CursorConversationMessage): {
     actor_id: "assistant",
     actor_label: CURSOR_ACTOR_LABEL,
     text: text ?? native,
-    attrs: retainedPayload(message.payload ?? { type: message.type, text: message.text }),
+    ...retainedPayload(message.payload ?? { type: message.type, text: message.text }),
   };
 }
 
@@ -388,6 +401,16 @@ function lastAssistantMessage(
   return undefined;
 }
 
+function latestTurnMessageIds(messages: CursorConversationMessage[]): Set<string> {
+  let start = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (classifyCursorMessage(messages[index])?.kind === "user") {
+      start = index;
+    }
+  }
+  return new Set(messages.slice(start).map((message) => message.id));
+}
+
 function lastMessageId(messages: CursorConversationMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     if (classifyCursorRecord(messages[index])) {
@@ -439,29 +462,42 @@ function nativeLabel(value: string): string {
 }
 
 const SOURCE_PAYLOAD_LIMIT = 8192;
+const SOURCE_ATTACHMENT = "source.json";
 
-function retainedPayload(payload: unknown): Record<string, JsonValue> | undefined {
+function retainedPayload(payload: unknown): {
+  attrs?: Record<string, JsonValue>;
+  content?: ContentPart[];
+} {
   if (payload === undefined) {
-    return undefined;
+    return {};
   }
   let encoded: string;
   try {
     encoded = JSON.stringify(payload);
   } catch {
-    return { payload: { retained: false, reason: "unserializable" } };
+    return { attrs: { payload: { retained: false, reason: "unserializable" } } };
   }
   if (!encoded) {
-    return undefined;
+    return {};
   }
   if (encoded.length <= SOURCE_PAYLOAD_LIMIT) {
-    return { payload: JSON.parse(encoded) as JsonValue };
+    return { attrs: { payload: JSON.parse(encoded) as JsonValue } };
   }
   return {
-    payload: {
-      retained: false,
-      reason: "truncated",
-      bytes: encoded.length,
-      preview: encoded.slice(0, 1024),
+    attrs: {
+      payload: {
+        retained: false,
+        reason: "truncated",
+        bytes: encoded.length,
+        preview: encoded.slice(0, 1024),
+        content_part: SOURCE_ATTACHMENT,
+      },
     },
+    content: [{
+      role: "attachment",
+      media_type: "application/json",
+      source_filename: SOURCE_ATTACHMENT,
+      bytes: Buffer.from(encoded, "utf8"),
+    }],
   };
 }

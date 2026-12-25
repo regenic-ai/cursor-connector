@@ -176,6 +176,9 @@ const sdkCursorLocalClient: CursorLocalClient = {
         name: info.name,
         status,
         latestRunId: live?.id ?? info.latestRunId,
+        ...(live?.requestId || info.requestId
+          ? { requestId: live?.requestId || info.requestId }
+          : {}),
         createdAt: info.createdAt ?? cached?.createdAt ?? now,
         updatedAt: live?.status === "ACTIVE" ? now : info.updatedAt ?? cached?.createdAt ?? now,
         ...(status === "ERROR" && (live?.errorText || info.error || readCursorAgentError(input.agentId))
@@ -211,11 +214,28 @@ const sdkCursorLocalClient: CursorLocalClient = {
       const live = liveRuns.get(input.agentId);
       const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
       const raw = await listAgentMessages(input.agentId, cwd);
+      const persisted = mapCursorSdkMessages(raw, input.agentId);
+      if (live?.status === "ACTIVE") {
+        // run.conversation() waits until this run ends. Poll must not wait.
+        return {
+          id: input.agentId,
+          messages: stampRequestId(
+            mergeConversationMessages(
+              persisted,
+              liveStreamMessages(live, input.agentId, currentTurnIndex(raw, persisted, live)),
+            ),
+            live.requestId,
+          ),
+        };
+      }
       return {
         id: input.agentId,
-        messages: withLiveAssistant(
-          mapCursorSdkMessages(raw, input.agentId),
-          live?.status === "ACTIVE" || live?.status === "ERROR" ? undefined : live,
+        messages: stampRequestId(
+          withLiveAssistant(
+            persisted,
+            live?.status === "ERROR" ? undefined : live,
+          ),
+          live?.requestId,
         ),
       };
     });
@@ -310,6 +330,7 @@ async function inspectAgent(
   createdAt?: string;
   updatedAt?: string;
   latestRunId?: string;
+  requestId?: string;
   error?: string;
 }> {
   const listed = await inspectLocalRuns(agentId, cwd);
@@ -333,6 +354,7 @@ async function inspectAgent(
         ?? stringOf(info.latestRunId)
         ?? stringOf(info.latest_run_id)
         ?? stringOf(info.runId),
+      requestId: listed?.requestId ?? stringOf(info.requestId),
       error: listed?.error,
     };
   } catch {
@@ -346,6 +368,7 @@ async function inspectLocalRuns(
 ): Promise<{
   status: string;
   latestRunId?: string;
+  requestId?: string;
   error?: string;
 } | undefined> {
   const latest = await latestLocalRun(agentId, cwd);
@@ -356,6 +379,7 @@ async function inspectLocalRuns(
   return {
     status,
     latestRunId: stringOf(latest.id) ?? stringOf(latest.runId),
+    requestId: stringOf(latest.requestId),
     ...(error ? { error } : {}),
   };
 }
@@ -402,12 +426,20 @@ export function watchCursorRun(
   agentId: string,
   onNotify: () => void,
 ): (() => void) | undefined {
-  const run = liveRuns.get(agentId)?.run;
+  const live = liveRuns.get(agentId);
+  const run = live?.run;
   const onDidChangeStatus = asObject(run).onDidChangeStatus;
-  if (!run || typeof onDidChangeStatus !== "function") {
+  if (!live || !run) {
     return undefined;
   }
-  return onDidChangeStatus.call(run, () => onNotify()) as () => void;
+  live.listeners.add(onNotify);
+  const stopStatus = typeof onDidChangeStatus === "function"
+    ? onDidChangeStatus.call(run, () => onNotify()) as () => void
+    : undefined;
+  return () => {
+    live.listeners.delete(onNotify);
+    stopStatus?.();
+  };
 }
 
 async function listAgentMessages(agentId: string, cwd?: string): Promise<unknown> {
@@ -526,7 +558,11 @@ async function sendPrompt(
     id: randomUUID(),
     agentId,
     status: "ACTIVE",
+    prompt: text,
     assistantText: "",
+    thinkingText: "",
+    tools: [],
+    listeners: new Set(),
     apiKey: extras?.apiKey,
     cwd: extras?.cwd,
     model,
@@ -539,8 +575,10 @@ async function sendPrompt(
       ...sdkMcpServers(mcpServersFor(agentId)),
     });
     state.id = idOf(run) ?? state.id;
+    state.requestId = stringOf(asObject(run).requestId);
     state.run = run;
     state.finished = pumpRun(run, state);
+    notifyLive(state);
     clearCursorAgentError(agentId);
     return run;
   } catch (error) {
@@ -610,7 +648,12 @@ interface LiveRun {
   id: string;
   agentId: string;
   status: "ACTIVE" | "IDLE" | "ERROR";
+  prompt: string;
   assistantText: string;
+  thinkingText: string;
+  tools: Array<{ id: string; name: string; payload: Record<string, unknown> }>;
+  listeners: Set<() => void>;
+  requestId?: string;
   errorText?: string;
   run?: unknown;
   finished?: Promise<void>;
@@ -637,12 +680,14 @@ async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
     if (state.status === "ACTIVE") {
       state.status = "IDLE";
     }
+    notifyLive(state);
     void flushAfterPump(state);
   } catch (error) {
     state.status = "ERROR";
     state.errorText =
       error instanceof Error ? error.message : "Cursor local run failed";
     rememberCursorAgentError(state.agentId, state.errorText);
+    notifyLive(state);
   }
 }
 
@@ -653,10 +698,8 @@ async function consumeStream(run: unknown, state: LiveRun): Promise<void> {
   }
   try {
     for await (const event of stream.call(run) as AsyncIterable<unknown>) {
-      const text = cursorAssistantTextFromEvent(event);
-      if (text) {
-        state.assistantText = `${state.assistantText}${text}`;
-      }
+      applyStreamEvent(state, event);
+      notifyLive(state);
     }
   } catch {
     // wait() below is the terminal result; a dropped stream still needs wait().
@@ -712,23 +755,47 @@ function applyRunResult(state: LiveRun, result: unknown): void {
 
 export function withLiveAssistant(
   messages: CursorConversation["messages"],
-  live?: LiveRun,
+  live?: Pick<LiveRun, "id" | "status" | "assistantText" | "agentId">,
 ): CursorConversation["messages"] {
   const text = live?.assistantText.trim();
-  if (!live || live.status === "ACTIVE" || live.status === "ERROR" || !text) {
+  if (!live || live.status === "ERROR" || !text) {
     return messages;
   }
   if (messages.some((message) => message.type === "assistant_message" && message.text === text)) {
     return messages;
   }
+  const last = messages[messages.length - 1];
+  if (last?.type === "assistant_message" && text.startsWith(last.text ?? "")) {
+    return messages.map((message) =>
+      message.id === last.id ? { ...message, text } : message,
+    );
+  }
   return [
     ...messages,
     {
-      id: cursorMessageId(live.id, "assistant"),
+      id: liveAssistantId(messages, live),
       type: "assistant_message",
       text,
     },
   ];
+}
+
+export function mergeConversationMessages(
+  persisted: CursorConversation["messages"],
+  live: CursorConversation["messages"],
+): CursorConversation["messages"] {
+  const byId = new Map(persisted.map((message) => [message.id, message]));
+  const order = persisted.map((message) => message.id);
+  for (const message of live) {
+    if (!byId.has(message.id)) {
+      order.push(message.id);
+    }
+    byId.set(message.id, { ...byId.get(message.id), ...message });
+  }
+  return order.flatMap((id) => {
+    const message = byId.get(id);
+    return message ? [message] : [];
+  });
 }
 
 export function cursorAssistantTextFromEvent(event: unknown): string | undefined {
@@ -768,7 +835,17 @@ export function mapCursorSdkMessages(
       return [];
     }
     const nested = asObject(object.message);
-    const turn = asObject(nested.agentConversationTurn ?? nested.turn);
+    const shell = shellTurnOf(object, nested);
+    if (shell) {
+      return [mapShellConversationTurn(object, shell, index)];
+    }
+    const turn = asObject(
+      nested.agentConversationTurn
+      ?? nested.turn
+      ?? object.turn
+      ?? (nested.userMessage || Array.isArray(nested.steps) ? nested : undefined)
+      ?? (object.userMessage || Array.isArray(object.steps) ? object : undefined),
+    );
     if (turn.userMessage || Array.isArray(turn.steps)) {
       return mapLocalConversationTurn(object, turn, index);
     }
@@ -815,13 +892,87 @@ function mapLocalConversationTurn(
     });
   }
   const steps = Array.isArray(turn.steps) ? turn.steps : [];
-  for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
-    const mappedStep = mapTurnStep(steps[stepIndex], cursorMessageId(base, "step", String(stepIndex)));
+  const counts = { thinking: 0, assistant: 0, tool: 0, other: 0 };
+  for (const step of steps) {
+    const mappedStep = mapTurnStep(step, stepIdentity(base, step, counts));
     if (mappedStep) {
       mapped.push(mappedStep);
     }
   }
   return mapped;
+}
+
+function stepIdentity(
+  base: string,
+  step: unknown,
+  counts: { thinking: number; assistant: number; tool: number; other: number },
+): string {
+  const block = asObject(step);
+  const type = stringOf(block.type)
+    ?? (block.thinkingMessage || block.thinking ? "thinkingMessage" : undefined)
+    ?? (block.toolCall || block.tool_call ? "toolCall" : undefined)
+    ?? (block.assistantMessage || block.assistant_message ? "assistantMessage" : undefined)
+    ?? "unknown";
+  if (type === "assistantMessage" || type === "assistant_message" || type === "assistant") {
+    const id = cursorMessageId(base, "assistant", String(counts.assistant));
+    counts.assistant += 1;
+    return id;
+  }
+  if (type === "thinkingMessage" || type === "thinking") {
+    const id = cursorMessageId(base, "thinking", String(counts.thinking));
+    counts.thinking += 1;
+    return id;
+  }
+  if (type === "toolCall" || type === "tool_call" || type === "tool") {
+    const nested = asObject(block.message ?? block.toolCall ?? block.tool_call);
+    const callId = stringOf(nested.call_id) ?? stringOf(nested.callId) ?? stringOf(block.call_id);
+    if (callId) {
+      return cursorMessageId(base, "tool", callId);
+    }
+    const id = cursorMessageId(base, "tool", String(counts.tool));
+    counts.tool += 1;
+    return id;
+  }
+  const id = cursorMessageId(base, type, String(counts.other));
+  counts.other += 1;
+  return id;
+}
+
+function shellTurnOf(
+  object: Record<string, unknown>,
+  nested: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const direct = asObject(object.shellConversationTurn ?? nested.shellConversationTurn);
+  if (direct.shellCommand || direct.shellOutput || direct.shell_command || direct.shell_output) {
+    return direct;
+  }
+  const types = [stringOf(object.type), stringOf(nested.type)];
+  if (!types.includes("shellConversationTurn")) {
+    return undefined;
+  }
+  const turn = asObject(object.turn ?? nested.turn);
+  return turn.shellCommand || turn.shellOutput || turn.shell_command || turn.shell_output
+    ? turn
+    : undefined;
+}
+
+function mapShellConversationTurn(
+  object: Record<string, unknown>,
+  turn: Record<string, unknown>,
+  index: number,
+): CursorConversation["messages"][number] {
+  const command = asObject(turn.shellCommand ?? turn.shell_command);
+  const output = asObject(turn.shellOutput ?? turn.shell_output);
+  const text = stringOf(command.command) ?? stringOf(output.stdout) ?? "shellConversationTurn";
+  return {
+    id:
+      stringOf(object.uuid)
+      ?? stringOf(object.id)
+      ?? `local-${index}`,
+    type: "shellConversationTurn",
+    text,
+    payload: object,
+  };
 }
 
 function mapTurnStep(
@@ -847,6 +998,140 @@ function mapTurnStep(
   }
   const text = activityText(block, type);
   return { id, type, text, payload: block };
+}
+
+function stampRequestId(
+  messages: CursorConversation["messages"],
+  requestId?: string,
+): CursorConversation["messages"] {
+  if (!requestId) {
+    return messages;
+  }
+  let latest = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index]?.type === "user_message") {
+      latest = index;
+    }
+  }
+  if (latest < 0) {
+    return messages;
+  }
+  return messages.map((message, index) =>
+    index >= latest ? { ...message, request_id: requestId } : message,
+  );
+}
+
+function liveStreamMessages(
+  live: LiveRun,
+  agentId: string,
+  turnIndex: number,
+): CursorConversation["messages"] {
+  const base = `${agentId}:${turnIndex}`;
+  const mapped: CursorConversation["messages"] = [];
+  if (live.prompt.trim()) {
+    mapped.push({
+      id: cursorMessageId(base, "user"),
+      type: "user_message",
+      text: live.prompt,
+    });
+  }
+  if (live.thinkingText.trim()) {
+    mapped.push({
+      id: cursorMessageId(base, "thinking", "0"),
+      type: "thinkingMessage",
+      text: live.thinkingText.trim(),
+      payload: { type: "thinking", text: live.thinkingText },
+    });
+  }
+  live.tools.forEach((tool, index) => {
+    mapped.push({
+      id: cursorMessageId(base, "tool", String(index)),
+      type: "toolCall",
+      text: tool.name,
+      payload: tool.payload,
+    });
+  });
+  if (live.assistantText.trim()) {
+    mapped.push({
+      id: cursorMessageId(base, "assistant", "0"),
+      type: "assistant_message",
+      text: live.assistantText.trim(),
+    });
+  }
+  return mapped;
+}
+
+function currentTurnIndex(
+  raw: unknown,
+  persisted: CursorConversation["messages"],
+  live: LiveRun,
+): number {
+  const items = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { messages?: unknown[] }).messages)
+      ? (raw as { messages: unknown[] }).messages
+      : [];
+  if (items.length === 0) {
+    return 0;
+  }
+  const lastUser = [...persisted].reverse().find((message) => message.type === "user_message");
+  return lastUser?.text === live.prompt ? items.length - 1 : items.length;
+}
+
+function liveAssistantId(
+  messages: CursorConversation["messages"],
+  live: Pick<LiveRun, "id" | "agentId">,
+): string {
+  const last = messages[messages.length - 1];
+  const turn = last?.id.match(/^(.*)\.(?:user|thinking|tool|assistant)(?:\.|$)/)?.[1];
+  if (turn) {
+    const assistants = messages.filter((message) =>
+      message.type === "assistant_message" && message.id.startsWith(`${turn}.assistant.`),
+    ).length;
+    return cursorMessageId(turn, "assistant", String(assistants));
+  }
+  return cursorMessageId(live.agentId ?? live.id, "assistant", "0");
+}
+
+function applyStreamEvent(state: LiveRun, event: unknown): void {
+  const object = asObject(event);
+  const type = stringOf(object.type);
+  const assistant = cursorAssistantTextFromEvent(event);
+  if (assistant) {
+    state.assistantText = `${state.assistantText}${assistant}`;
+    return;
+  }
+  if (type === "thinking") {
+    const text = stringOf(object.text);
+    if (text) {
+      state.thinkingText = `${state.thinkingText}${text}`;
+    }
+    return;
+  }
+  if (type !== "tool_call") {
+    return;
+  }
+  const callId = stringOf(object.call_id) ?? stringOf(object.callId);
+  if (!callId) {
+    return;
+  }
+  const entry = {
+    id: callId,
+    name: stringOf(object.name) ?? "tool_call",
+    payload: object,
+  };
+  const index = state.tools.findIndex((tool) => tool.id === callId);
+  if (index >= 0) {
+    state.tools[index] = entry;
+    return;
+  }
+  state.tools.push(entry);
+}
+
+function notifyLive(state: LiveRun): void {
+  for (const listener of state.listeners) {
+    listener();
+  }
 }
 
 function activityText(block: Record<string, unknown>, type: string): string {

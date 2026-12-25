@@ -34,6 +34,8 @@ export interface CursorAgentSummary {
   createdAt?: string;
   updatedAt?: string;
   latestRunId?: string;
+  /** Native request identity for the latest run, when the source provided one. */
+  requestId?: string;
   /** Native failure detail when status is ERROR. */
   error?: string;
 }
@@ -43,6 +45,7 @@ export interface CursorConversationMessage {
   type: string;
   text?: string;
   payload?: unknown;
+  request_id?: string;
 }
 
 export interface CursorConversation {

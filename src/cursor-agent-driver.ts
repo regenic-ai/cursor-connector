@@ -42,6 +42,11 @@ import { cursorLocaleTables } from "./locales";
 import { cursorAgentPlugin, cursorStreamKey } from "./plugin";
 import { probeCursorCatalog } from "./probe";
 
+/** Local Cursor sessions accept MCP servers on create and send. */
+export function cursorCanAttachMcp(): boolean {
+  return true;
+}
+
 export const cursorAgentDriver: ChannelDriver = {
   connector_type: "cursor-agent",
   source: CURSOR_SOURCE,
@@ -103,7 +108,7 @@ export const cursorAgentDriver: ChannelDriver = {
       await_reply: true,
       list_title: "prompt",
       create_with_task: true,
-      create_mcp: true,
+      create_mcp: cursorCanAttachMcp(),
       hold_while_working: true,
     };
   },

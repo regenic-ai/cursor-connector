@@ -88,6 +88,7 @@ describe("CursorAgentPollConnector", () => {
     const working = result.batch.records.find((record) => record.type === "thread_status");
     assert.equal(working?.external_id, "bc-1:working.run-2");
     assert.equal(surface(working).activity, "working");
+    assert.equal(surface(working).turn.synthetic, true);
     assert.equal(
       result.batch.records.find((record) => record.operation === "revise")?.external_id,
       "bc-1:msg-2",
@@ -368,6 +369,51 @@ describe("CursorAgentPollConnector", () => {
     const revised = second.batch.records.find((record) => record.external_id === "bc-1:msg-2");
     assert.equal(revised.operation, "revise");
     assert.equal(revised.type, "activity");
+  });
+
+  it("keeps the source request id on the latest turn", async () => {
+    const connector = createConnector({
+      async getAgent() {
+        return agent({ requestId: "req-9" });
+      },
+      async getConversation() {
+        return { id: "bc-1", messages: messages() };
+      },
+    });
+    const result = await connector.poll(null);
+    assert.equal(surface(result.batch.records[0]).request_id, "req-9");
+    assert.equal(surface(result.batch.records[1]).request_id, "req-9");
+    assert.equal(
+      surface(result.batch.records.find((record) => record.type === "thread_status")).request_id,
+      "req-9",
+    );
+  });
+
+  it("keeps an oversized activity payload as an attachment", async () => {
+    const payload = { type: "glob", blob: "x".repeat(9000) };
+    const connector = createConnector({
+      async getAgent() {
+        return agent();
+      },
+      async getConversation() {
+        return {
+          id: "bc-1",
+          messages: [
+            { id: "msg-1", type: "user_message", text: "Find files" },
+            { id: "msg-2", type: "toolCall", text: "glob", payload },
+          ],
+        };
+      },
+    });
+    const result = await connector.poll(null);
+    const activity = result.batch.records[1];
+    assert.equal(activity.type, "activity");
+    assert.equal(activity.attrs.payload.retained, false);
+    assert.equal(activity.attrs.payload.reason, "truncated");
+    assert.equal(activity.attrs.payload.content_part, "source.json");
+    const attachment = activity.content.find((part) => part.role === "attachment");
+    assert.equal(attachment.source_filename, "source.json");
+    assert.match(Buffer.from(attachment.bytes).toString("utf8"), /"blob":"x{20}/);
   });
 
   it("keeps local SDK turn ids on the same inbox conversation as the agent", async () => {

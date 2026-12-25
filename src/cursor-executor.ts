@@ -18,6 +18,7 @@ import {
   cursorScheduleRef,
   listCursorContextTools,
 } from "./cursor-context";
+import { cursorCanAttachMcp } from "./cursor-agent-driver";
 import { cursorLocalClient } from "./cursor-local-client";
 import { readCursorApiKey } from "./cursor-credentials";
 import { CURSOR_API_KEY_ENV } from "./cursor-api-client";
@@ -46,8 +47,8 @@ export const cursorTaskExecutor: TaskExecutor = {
       steer: true,
       continue: true,
       cancel: true,
-      mcp: true,
-      client_tools: true,
+      mcp: cursorCanAttachMcp(),
+      client_tools: cursorCanAttachMcp(),
       local_workspace: true,
       wait: true,
       output_proven: false,
