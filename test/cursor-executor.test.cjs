@@ -268,4 +268,176 @@ describe("cursorTaskExecutor", () => {
       /without a session/,
     );
   });
+
+  it("writes the first task after opening an empty session", async () => {
+    const spawned = [];
+    const sent = [];
+    await cursorTaskExecutor.start(
+      {
+        work_item: { id: "w1", thread_id: "feishu:oc_1" },
+        recipe: { id: "r1", executor_type: "cursor", executor_config: {} },
+        evidence_text: "please handle the ticket",
+      },
+      ctx({
+        sysoutCreateWithTask: async () => false,
+        spawnSysout: async (options) => {
+          spawned.push(options);
+          return { source: "cursor", target: "agent-1" };
+        },
+        writeStdin: async (_thread, text) => {
+          sent.push(text);
+        },
+      }),
+    );
+    assert.equal(spawned[0].text, undefined);
+    assert.match(sent[0], /please handle the ticket/);
+  });
+
+  it("proves only the native run bound to the stored request", async () => {
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return { id: "agent-1" };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+      async readRequestRun(input) {
+        if (input.requestId !== "prompt-1") return undefined;
+        return { state: "finished", runId: "run-native", result: "明细已列出" };
+      },
+    });
+    try {
+      const proven = await cursorTaskExecutor.status(
+        {
+          id: "run-1",
+          status: "running",
+          agent_thread_id: "cursor:agent-1",
+          checkpoint: { prompt_request_id: "prompt-1" },
+        },
+        ctx({
+          readTranscript: async () => ({
+            kind: "assistant",
+            text: "上一轮的旧回答",
+            turn: { state: "ended", ok: true },
+          }),
+        }),
+      );
+      assert.equal(proven.status, "completed");
+      assert.equal(proven.output_proven, true);
+      assert.equal(proven.result.summary, "明细已列出");
+
+      const sessionOnly = await cursorTaskExecutor.status(
+        {
+          id: "run-2",
+          status: "running",
+          agent_thread_id: "cursor:agent-1",
+          checkpoint: { prompt_request_id: "prompt-missing" },
+        },
+        ctx({
+          readTranscript: async () => ({
+            kind: "assistant",
+            text: "上一轮的旧回答",
+            turn: { state: "ended", ok: true },
+          }),
+        }),
+      );
+      assert.equal(sessionOnly.output_proven, undefined);
+      assert.equal(sessionOnly.request_closed, undefined);
+    } finally {
+      setCursorLocalClientForTests();
+    }
+  });
+
+  it("closes a failed native run without proving a body", async () => {
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return { id: "agent-1" };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+      async readRequestRun() {
+        return { state: "error", runId: "run-fail", error: "provider down" };
+      },
+    });
+    try {
+      const handle = await cursorTaskExecutor.status(
+        {
+          id: "run-fail",
+          status: "running",
+          agent_thread_id: "cursor:agent-1",
+          checkpoint: { prompt_request_id: "prompt-fail" },
+        },
+        ctx({
+          readTranscript: async () => ({
+            kind: "assistant",
+            text: "provider down",
+            turn: { state: "ended", ok: false, reason: "error" },
+          }),
+        }),
+      );
+      assert.equal(handle.status, "failed");
+      assert.equal(handle.output_proven, undefined);
+      assert.equal(handle.request_closed, true);
+      assert.equal(handle.result.summary, "provider down");
+    } finally {
+      setCursorLocalClientForTests();
+    }
+  });
+
+  it("keeps the stored request on a client-tool follow-up", async () => {
+    const sent = [];
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return { id: "agent-1" };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+      async readRequestRun() {
+        return { state: "queued" };
+      },
+    });
+    try {
+    await cursorTaskExecutor.resume(
+      {
+        run: {
+          id: "run-1",
+          status: "waiting_human",
+          agent_thread_id: "cursor:agent-1",
+          checkpoint: { prompt_request_id: "prompt-1" },
+        },
+        work_item: { id: "w1" },
+        recipe: { id: "r1", executor_type: "cursor", executor_config: {} },
+        input: "tool result",
+      },
+      ctx({
+        writeStdin: async (_thread, text, options) => {
+          sent.push({ text, options });
+        },
+      }),
+    );
+    assert.deepEqual(sent, [{ text: "tool result", options: { idempotency_key: "prompt-1" } }]);
+    } finally {
+      setCursorLocalClientForTests();
+    }
+  });
 });

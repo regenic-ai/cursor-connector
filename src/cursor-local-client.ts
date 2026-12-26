@@ -8,8 +8,15 @@ import { cursorMessageId } from "./cursor-ids";
 import {
   dequeueCursorPendingSend,
   enqueueCursorPendingSend,
+  listCursorPendingSends,
   prependCursorPendingSend,
 } from "./cursor-pending-sends";
+import {
+  bindCursorRequestRun,
+  latestCursorRequestRunId,
+  markCursorRequestQueued,
+  readCursorRequestBinding,
+} from "./cursor-request-runs";
 import { ensureCursorSdkPlatformBinaries } from "./cursor-sdk-binaries";
 import {
   clearCursorAgentError,
@@ -42,7 +49,8 @@ export const CURSOR_MODEL_OPTIONS = [
 export interface CursorLocalCreateInput {
   apiKey: string;
   cwd: string;
-  text: string;
+  /** Absent when the session opens empty and the first task is a later send. */
+  text?: string;
   model?: string;
   /** HTTP MCP servers for this agent; resupplied when it is resumed. */
   mcpServers?: Record<string, { url: string; headers?: Record<string, string> }>;
@@ -54,6 +62,17 @@ export interface CursorLocalSendInput {
   text: string;
   cwd?: string;
   model?: string;
+  /** Kernel request id. Local Cursor generates its own requestId, so this is stored beside the run. */
+  idempotencyKey?: string;
+}
+
+export type CursorRequestRunState = "queued" | "running" | "finished" | "error" | "cancelled";
+
+export interface CursorRequestRun {
+  state: CursorRequestRunState;
+  runId?: string;
+  result?: string;
+  error?: string;
 }
 
 export interface CursorLocalCancelInput {
@@ -73,6 +92,12 @@ export interface CursorLocalClient {
   }): Promise<CursorConversation>;
   flushPending?(input: { apiKey: string; agentId: string; cwd?: string }): Promise<void>;
   cancel?(input: CursorLocalCancelInput): Promise<void>;
+  readRequestRun?(input: {
+    apiKey: string;
+    agentId: string;
+    requestId: string;
+    cwd?: string;
+  }): Promise<CursorRequestRun | undefined>;
 }
 
 let injected: CursorLocalClient | undefined;
@@ -121,8 +146,12 @@ const sdkCursorLocalClient: CursorLocalClient = {
       agentMcpServers.set(agentId, input.mcpServers);
       rememberCursorAgentMcp(agentId, input.mcpServers);
     }
+    const text = input.text?.trim();
+    if (!text) {
+      return { agentId };
+    }
     const run = await withCursorAgentLock(agentId, () =>
-      sendPrompt(agent, input.text, input.model, agentId, {
+      sendPrompt(agent, text, input.model, agentId, {
         apiKey: input.apiKey,
         cwd: input.cwd,
       }),
@@ -135,6 +164,12 @@ const sdkCursorLocalClient: CursorLocalClient = {
 
   async send(input) {
     return withCursorAgentLock(input.agentId, async () => {
+      const requestId = input.idempotencyKey?.trim();
+      if (requestId) {
+        const replay = await replayBoundRequest(input, requestId);
+        if (replay) return replay;
+        markCursorRequestQueued(input.agentId, requestId);
+      }
       const live = liveRuns.get(input.agentId);
       if (isBusyStatus(live?.status)) {
         return enqueueFollowUp(input);
@@ -149,8 +184,11 @@ const sdkCursorLocalClient: CursorLocalClient = {
         const run = await sendPrompt(agent, input.text, input.model, input.agentId, {
           apiKey: input.apiKey,
           cwd: input.cwd ?? cwd,
+          idempotencyKey: requestId,
         });
-        return { id: idOf(run) ?? randomUUID() };
+        const runId = idOf(run) ?? randomUUID();
+        if (requestId) bindCursorRequestRun(input.agentId, requestId, runId);
+        return { id: runId };
       } catch (error) {
         if (isAgentBusy(error)) {
           return enqueueFollowUp(input);
@@ -238,6 +276,23 @@ const sdkCursorLocalClient: CursorLocalClient = {
           live?.requestId,
         ),
       };
+    });
+  },
+
+  async readRequestRun(input) {
+    return withCursorAgentLock(input.agentId, async () => {
+      const requestId = input.requestId.trim();
+      if (!requestId) return undefined;
+      const pending = listCursorPendingSends(input.agentId)
+        .some((item) => item.idempotencyKey === requestId);
+      const binding = readCursorRequestBinding(input.agentId, requestId);
+      if (pending || binding?.queued) {
+        return { state: "queued" };
+      }
+      const runId = latestCursorRequestRunId(input.agentId, requestId);
+      if (!runId) return undefined;
+      const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
+      return readNativeRun(input.agentId, runId, cwd);
     });
   },
 
@@ -459,6 +514,7 @@ export type SdkModule = {
     resume(id: string, input: unknown): Promise<unknown>;
     get?: (id: string, options?: unknown) => Promise<unknown>;
     listRuns?: (id: string, options?: unknown) => Promise<unknown>;
+    getRun?: (runId: string, options?: unknown) => Promise<unknown>;
     cancelRun?: (runId: string, options?: unknown) => Promise<void>;
     messages?: {
       list?: (id: string, options?: unknown) => Promise<unknown>;
@@ -483,6 +539,108 @@ async function loadSdk(): Promise<SdkModule> {
   }
 }
 
+async function replayBoundRequest(
+  input: CursorLocalSendInput,
+  requestId: string,
+): Promise<{ id: string } | undefined> {
+  const pending = listCursorPendingSends(input.agentId)
+    .find((item) => item.idempotencyKey === requestId);
+  if (pending) return { id: pending.id };
+  const binding = readCursorRequestBinding(input.agentId, requestId);
+  if (binding?.queued && binding.runIds.length === 0) {
+    return { id: requestId };
+  }
+  const runId = latestCursorRequestRunId(input.agentId, requestId);
+  if (!runId || binding?.queued) return undefined;
+  const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
+  const native = await readNativeRun(input.agentId, runId, cwd);
+  if (native?.state === "running" || native?.state === "queued") {
+    return { id: runId };
+  }
+  return undefined;
+}
+
+async function readNativeRun(
+  agentId: string,
+  runId: string,
+  cwd: string,
+): Promise<CursorRequestRun> {
+  const live = liveRuns.get(agentId);
+  if (live?.id === runId) {
+    if (live.status === "ACTIVE") {
+      return { state: "running", runId };
+    }
+    if (live.status === "ERROR") {
+      const cancelled = live.errorText === "cancelled";
+      return {
+        state: cancelled ? "cancelled" : "error",
+        runId,
+        ...(live.assistantText.trim() ? { result: live.assistantText.trim() } : {}),
+        error: live.errorText ?? (cancelled ? "cancelled" : "error"),
+      };
+    }
+    return {
+      state: "finished",
+      runId,
+      ...(live.assistantText.trim() ? { result: live.assistantText.trim() } : {}),
+    };
+  }
+  const { Agent } = await loadSdk();
+  let run: Record<string, unknown> | undefined;
+  if (typeof Agent.getRun === "function") {
+    try {
+      run = asObject(await Agent.getRun(runId, { runtime: "local", ...(cwd ? { cwd } : {}) }));
+    } catch {
+      run = undefined;
+    }
+  }
+  if (!run || !(stringOf(run.id) ?? stringOf(run.runId))) {
+    run = await listedRun(agentId, runId, cwd);
+  }
+  if (!run) {
+    return { state: "running", runId };
+  }
+  const status = stringOf(run.status);
+  const result = stringOf(run.result);
+  const error = stringOf(asObject(run.error).message) ?? stringOf(run.error);
+  if (status === "cancelled" || status === "CANCELLED") {
+    return { state: "cancelled", runId, error: error ?? "cancelled", ...(result ? { result } : {}) };
+  }
+  if (status === "error" || status === "ERROR" || status === "expired" || status === "EXPIRED") {
+    return { state: "error", runId, error: error ?? status, ...(result ? { result } : {}) };
+  }
+  if (status === "finished" || status === "FINISHED" || status === "IDLE") {
+    return { state: "finished", runId, ...(result ? { result } : {}) };
+  }
+  return { state: "running", runId, ...(result ? { result } : {}) };
+}
+
+async function listedRun(
+  agentId: string,
+  runId: string,
+  cwd: string,
+): Promise<Record<string, unknown> | undefined> {
+  const { Agent } = await loadSdk();
+  if (typeof Agent.listRuns !== "function") return undefined;
+  try {
+    const listed = await Agent.listRuns(agentId, {
+      runtime: "local",
+      limit: 50,
+      ...(cwd ? { cwd } : {}),
+    });
+    const items = Array.isArray(listed)
+      ? listed
+      : Array.isArray(asObject(listed).items)
+        ? asObject(listed).items as unknown[]
+        : [];
+    return items.map((item) => asObject(item)).find((item) =>
+      (stringOf(item.id) ?? stringOf(item.runId)) === runId,
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 function enqueueFollowUp(input: CursorLocalSendInput): { id: string } {
   const id = randomUUID();
   enqueueCursorPendingSend({
@@ -491,7 +649,11 @@ function enqueueFollowUp(input: CursorLocalSendInput): { id: string } {
     text: input.text,
     cwd: input.cwd,
     model: input.model,
+    idempotencyKey: input.idempotencyKey,
   });
+  if (input.idempotencyKey?.trim()) {
+    markCursorRequestQueued(input.agentId, input.idempotencyKey);
+  }
   return { id };
 }
 
@@ -510,10 +672,15 @@ async function flushOnePendingUnlocked(
     const cwd = next.cwd ?? creds.cwd;
     const model = next.model ?? creds.model;
     const agent = await agentFor(agentId, creds.apiKey, cwd, model);
-    await sendPrompt(agent, next.text, model, agentId, {
+    const run = await sendPrompt(agent, next.text, model, agentId, {
       apiKey: creds.apiKey,
       cwd,
+      idempotencyKey: next.idempotencyKey,
     });
+    const runId = idOf(run);
+    if (next.idempotencyKey?.trim() && runId) {
+      bindCursorRequestRun(agentId, next.idempotencyKey, runId);
+    }
   } catch (error) {
     prependCursorPendingSend(next);
     if (isAgentBusy(error)) {
@@ -548,7 +715,7 @@ async function sendPrompt(
   text: string,
   model: string | undefined,
   agentId: string,
-  extras?: { apiKey?: string; cwd?: string },
+  extras?: { apiKey?: string; cwd?: string; idempotencyKey?: string },
 ): Promise<unknown> {
   const send = agent.send;
   if (typeof send !== "function") {
@@ -573,6 +740,7 @@ async function sendPrompt(
     const run = await send.call(agent, text, {
       model: cursorModelSelection(model),
       ...sdkMcpServers(mcpServersFor(agentId)),
+      ...(extras?.idempotencyKey ? { idempotencyKey: extras.idempotencyKey } : {}),
     });
     state.id = idOf(run) ?? state.id;
     state.requestId = stringOf(asObject(run).requestId);

@@ -4,6 +4,7 @@ export * from "./cursor-agent-egress";
 export * from "./cursor-credentials";
 export * from "./cursor-local-client";
 export * from "./cursor-pending-sends";
+export * from "./cursor-request-runs";
 export * from "./plugin";
 export * from "./cursor-agent-driver";
 export * from "./cursor-executor";

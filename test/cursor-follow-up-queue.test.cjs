@@ -13,6 +13,7 @@ const {
   listCursorPendingSends,
   setCursorPendingSendsForTests,
 } = require("../dist/cursor-pending-sends");
+const { setCursorRequestRunsForTests } = require("../dist/cursor-request-runs");
 
 const AGENT_ID = "agent-00000000-0000-4000-8000-000000000099";
 setCursorAgentStateForTests({});
@@ -91,6 +92,7 @@ describe("cursor follow-up queue", () => {
     setCursorLocalClientForTests();
     resetCursorLocalClientStateForTests();
     setCursorPendingSendsForTests();
+    setCursorRequestRunsForTests();
     setCursorAgentCwdMapForTests();
     setCursorAgentStateForTests({});
   });
@@ -99,20 +101,25 @@ describe("cursor follow-up queue", () => {
     const sdk = fakeSdk({ status: "ACTIVE" });
     setCursorSdkModuleForTests(sdk);
     setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
     setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
     const receipt = await cursorLocalClient().send({
       apiKey: "key-1",
       agentId: AGENT_ID,
       text: "follow up later",
       cwd: "/tmp/ws",
+      idempotencyKey: "prompt-queue",
     });
     assert.equal(typeof receipt.id, "string");
     assert.equal(receipt.id.length > 0, true);
     assert.deepEqual(sdk.resumes, []);
     assert.deepEqual(sdk.sends, []);
     assert.deepEqual(
-      listCursorPendingSends(AGENT_ID).map((item) => item.text),
-      ["follow up later"],
+      listCursorPendingSends(AGENT_ID).map((item) => ({
+        text: item.text,
+        idempotencyKey: item.idempotencyKey,
+      })),
+      [{ text: "follow up later", idempotencyKey: "prompt-queue" }],
     );
   });
 
@@ -223,5 +230,38 @@ describe("cursor follow-up queue", () => {
       );
       assert.deepEqual(listCursorPendingSends(AGENT_ID), []);
     });
+  });
+
+  it("keeps the kernel request id when a queued follow-up is flushed", async () => {
+    const sdk = fakeSdk({ hangWait: true });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "start long job",
+      cwd: "/tmp/ws",
+    });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "hold until idle",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-flush",
+    });
+    sdk.releaseWait();
+    await eventually(() => {
+      assert.equal(sdk.sends.length, 2);
+      assert.equal(sdk.sends[1].options?.idempotencyKey, "prompt-flush");
+    });
+    const proven = await cursorLocalClient().readRequestRun({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      requestId: "prompt-flush",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(proven?.runId, "run-2");
   });
 });

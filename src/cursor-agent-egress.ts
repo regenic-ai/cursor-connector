@@ -3,7 +3,7 @@ import { CursorApiError } from "./cursor-api-client";
 import { CURSOR_SOURCE } from "./cursor-agent-poll-connector";
 
 export interface CursorFollowUpClient {
-  createRun(agentId: string, text: string): Promise<{ id: string }>;
+  createRun(agentId: string, text: string, idempotencyKey?: string): Promise<{ id: string }>;
 }
 
 export interface CursorAgentEgressOptions {
@@ -32,7 +32,7 @@ export class CursorAgentEgress implements EgressAdapter {
       throw new CursorApiError("Send intent must include a text body", 400, "send_failed");
     }
     const agentId = intent.target?.scope_id ?? this.options.agent_id;
-    const run = await this.client.createRun(agentId, text);
+    const run = await this.client.createRun(agentId, text, intent.idempotency_key);
     return { accepted: true, rpc_id: run.id };
   }
 }

@@ -103,7 +103,6 @@ describe("cursorAgentDriver", () => {
       create: true,
       await_reply: true,
       list_title: "prompt",
-      create_with_task: true,
       create_mcp: true,
       hold_while_working: true,
     });
@@ -275,9 +274,14 @@ describe("cursorAgentDriver", () => {
     );
     assert.equal(custom.target, "agent-local-1");
     assert.equal(calls[1].model, "composer-2");
-    await assert.rejects(
-      () => cursorAgentDriver.createThread(installation({ runtime: "local" }), {}, {}, {}),
+    const empty = await cursorAgentDriver.createThread(
+      installation({ runtime: "local" }),
+      {},
+      { CURSOR_API_KEY: "key-1" },
+      { cwd: "/tmp/repo" },
     );
+    assert.equal(empty.target, "agent-local-1");
+    assert.equal(calls[2].text, undefined);
     setCursorLocalClientForTests();
   });
 

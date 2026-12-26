@@ -8,8 +8,8 @@ describe("CursorAgentEgress", () => {
     const calls = [];
     const egress = new CursorAgentEgress(
       {
-        async createRun(agentId, text) {
-          calls.push({ agentId, text });
+        async createRun(agentId, text, idempotencyKey) {
+          calls.push({ agentId, text, idempotencyKey });
           return { id: "run-2" };
         },
       },
@@ -18,10 +18,11 @@ describe("CursorAgentEgress", () => {
 
     const receipt = await egress.send({
       installation_id: "cursor-1",
+      idempotency_key: "prompt-1",
       content: [{ role: "body", media_type: "text/plain", text: "Also add tests" }],
     });
 
-    assert.deepEqual(calls, [{ agentId: "bc-1", text: "Also add tests" }]);
+    assert.deepEqual(calls, [{ agentId: "bc-1", text: "Also add tests", idempotencyKey: "prompt-1" }]);
     assert.deepEqual(receipt, { accepted: true, rpc_id: "run-2" });
   });
 
