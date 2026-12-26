@@ -1,6 +1,6 @@
 {
-  "name": "@regenicapi/cursor-connector",
-  "version": "0.1.8",
+  "name": "@regenic-ai/cursor-connector",
+  "version": "0.1.9",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -20,7 +20,10 @@
   "regenic": {
     "plugin": true,
     "catalogOrder": 40,
-    "id": "@regenicapi/cursor-connector",
+    "id": "@regenic-ai/cursor-connector",
+    "legacyIds": [
+      "@regenicapi/cursor-connector"
+    ],
     "displayName": "Cursor",
     "displayNames": {
       "en": "Cursor",
@@ -45,8 +48,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "Reports the tool Cursor is actually running, and stops a hung cancel so the next message can reconnect.",
-      "zh": "报告 Cursor 正在调用的工具，并在取消卡住时停掉这一轮，让下一条消息可以重连。"
+      "en": "Publishes as @regenic-ai/cursor-connector, and proves a Cursor result from the native run bound to the kernel request.",
+      "zh": "以 @regenic-ai/cursor-connector 发布，并按内核请求核对 Cursor 原生结果。"
     },
     "purpose": "tools",
     "connectionMode": "any",

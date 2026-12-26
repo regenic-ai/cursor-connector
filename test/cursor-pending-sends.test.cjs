@@ -51,13 +51,14 @@ describe("cursor pending sends", () => {
       agentId: "agent-1",
       text: "later",
       cwd: "/tmp/ws",
+      idempotencyKey: "prompt-1",
     });
     const raw = readFileSync(file, "utf8");
     assert.equal(raw.includes("apiKey"), false);
     assert.equal(raw.includes("sk-"), false);
     setCursorPendingSendsForTests();
     assert.deepEqual(listCursorPendingSends("agent-1"), [
-      { id: "rpc-1", agentId: "agent-1", text: "later", cwd: "/tmp/ws" },
+      { id: "rpc-1", agentId: "agent-1", text: "later", cwd: "/tmp/ws", idempotencyKey: "prompt-1" },
     ]);
   });
 });

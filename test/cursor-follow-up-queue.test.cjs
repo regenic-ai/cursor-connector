@@ -13,6 +13,7 @@ const {
   listCursorPendingSends,
   setCursorPendingSendsForTests,
 } = require("../dist/cursor-pending-sends");
+const { setCursorRequestRunsForTests } = require("../dist/cursor-request-runs");
 
 const AGENT_ID = "agent-00000000-0000-4000-8000-000000000099";
 setCursorAgentStateForTests({});
@@ -39,7 +40,11 @@ function fakeSdk(options = {}) {
         async wait() {
           await waitGate;
         },
-        async *stream() {},
+        async *stream() {
+          if (typeof options.streamImpl === "function") {
+            yield* options.streamImpl(text, sends.length);
+          }
+        },
       };
     },
   };
@@ -58,9 +63,22 @@ function fakeSdk(options = {}) {
       async get() {
         return { status: options.status ?? "IDLE", cwd: "/tmp/ws" };
       },
+      ...(options.persistRuns
+        ? {
+            async listRuns() {
+              return {
+                items: sends.map((_, index) => ({
+                  id: `run-${index + 1}`,
+                  status: "finished",
+                  createdAt: index + 1,
+                })),
+              };
+            },
+          }
+        : {}),
       messages: {
         async list() {
-          return [];
+          return options.messages ?? [];
         },
       },
     },
@@ -91,6 +109,7 @@ describe("cursor follow-up queue", () => {
     setCursorLocalClientForTests();
     resetCursorLocalClientStateForTests();
     setCursorPendingSendsForTests();
+    setCursorRequestRunsForTests();
     setCursorAgentCwdMapForTests();
     setCursorAgentStateForTests({});
   });
@@ -99,20 +118,25 @@ describe("cursor follow-up queue", () => {
     const sdk = fakeSdk({ status: "ACTIVE" });
     setCursorSdkModuleForTests(sdk);
     setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
     setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
     const receipt = await cursorLocalClient().send({
       apiKey: "key-1",
       agentId: AGENT_ID,
       text: "follow up later",
       cwd: "/tmp/ws",
+      idempotencyKey: "prompt-queue",
     });
     assert.equal(typeof receipt.id, "string");
     assert.equal(receipt.id.length > 0, true);
     assert.deepEqual(sdk.resumes, []);
     assert.deepEqual(sdk.sends, []);
     assert.deepEqual(
-      listCursorPendingSends(AGENT_ID).map((item) => item.text),
-      ["follow up later"],
+      listCursorPendingSends(AGENT_ID).map((item) => ({
+        text: item.text,
+        idempotencyKey: item.idempotencyKey,
+      })),
+      [{ text: "follow up later", idempotencyKey: "prompt-queue" }],
     );
   });
 
@@ -223,5 +247,317 @@ describe("cursor follow-up queue", () => {
       );
       assert.deepEqual(listCursorPendingSends(AGENT_ID), []);
     });
+  });
+
+  it("keeps the kernel request id when a queued follow-up is flushed", async () => {
+    const sdk = fakeSdk({ hangWait: true });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "start long job",
+      cwd: "/tmp/ws",
+    });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "hold until idle",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-flush",
+    });
+    sdk.releaseWait();
+    await eventually(() => {
+      assert.equal(sdk.sends.length, 2);
+      assert.equal(sdk.sends[1].options?.idempotencyKey, "prompt-flush");
+    });
+    const proven = await cursorLocalClient().readRequestRun({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      requestId: "prompt-flush",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(proven?.runId, "run-2");
+  });
+
+  it("retries the same request after a send fails before any run is bound", async () => {
+    let attempts = 0;
+    const sdk = fakeSdk({
+      async sendImpl() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("network down");
+        }
+        return {
+          id: "run-retry",
+          async wait() {},
+          async *stream() {},
+        };
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await assert.rejects(
+      () => cursorLocalClient().send({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        text: "first try",
+        cwd: "/tmp/ws",
+        idempotencyKey: "prompt-retry",
+      }),
+      /network down/,
+    );
+    const receipt = await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "first try",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-retry",
+    });
+    assert.equal(receipt.id, "run-retry");
+    assert.equal(sdk.sends.length, 2);
+    const observed = await cursorLocalClient().readRequestRun({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      requestId: "prompt-retry",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(observed?.runId, "run-retry");
+  });
+
+  it("keeps the request open after a client tool ends the native run", async () => {
+    const sdk = fakeSdk({
+      streamImpl: async function* streamImpl(_text, attempt) {
+        if (attempt === 1) {
+          yield {
+            type: "tool_call",
+            call_id: "call-ask",
+            name: "mcp",
+            status: "completed",
+            args: { toolName: "ask_user" },
+          };
+        }
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await eventually(async () => {
+      const paused = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-tool",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(paused?.state, "queued");
+    });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "tool result",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await eventually(async () => {
+      const proven = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-tool",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(proven?.state, "finished");
+      assert.equal(proven?.runId, "run-2");
+    });
+  });
+
+  it("queues a client-tool result while the bound run is still running", async () => {
+    const sdk = fakeSdk({ hangWait: true });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    const replay = await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    assert.equal(replay.id, "run-1");
+    assert.equal(sdk.sends.length, 1);
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "tool result",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    assert.equal(sdk.sends.length, 1);
+    assert.deepEqual(
+      listCursorPendingSends(AGENT_ID).map((item) => item.text),
+      ["tool result"],
+    );
+    sdk.releaseWait();
+    await eventually(() => {
+      assert.deepEqual(
+        sdk.sends.map((item) => item.text),
+        ["need a decision", "tool result"],
+      );
+    });
+  });
+
+  it("keeps the request open when the stream missed the client tool", async () => {
+    const sdk = fakeSdk({
+      messages: [
+        {
+          type: "user",
+          uuid: "turn-1",
+          agent_id: AGENT_ID,
+          message: {
+            agentConversationTurn: {
+              userMessage: { text: "need a decision" },
+              steps: [
+                { type: "toolCall", message: { type: "ask_user", name: "ask_user" } },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-missed",
+    });
+    await eventually(async () => {
+      const paused = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-missed",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(paused?.state, "queued");
+    });
+  });
+
+  it("records a client tool even when the stream event has no call id", async () => {
+    const sdk = fakeSdk({
+      streamImpl: async function* streamImpl() {
+        yield {
+          type: "tool_call",
+          name: "mcp",
+          status: "completed",
+          args: { toolName: "ask_user" },
+        };
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-nocall",
+    });
+    await eventually(async () => {
+      const paused = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-nocall",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(paused?.state, "queued");
+    });
+  });
+
+  it("does not reopen a finished request because a later turn called a client tool", async () => {
+    const sdk = fakeSdk({
+      persistRuns: true,
+      messages: [
+        {
+          type: "user",
+          uuid: "turn-1",
+          agent_id: AGENT_ID,
+          message: {
+            agentConversationTurn: {
+              userMessage: { text: "first request" },
+              steps: [
+                { type: "assistantMessage", message: { text: "done" } },
+              ],
+            },
+          },
+        },
+        {
+          type: "user",
+          uuid: "turn-2",
+          agent_id: AGENT_ID,
+          message: {
+            agentConversationTurn: {
+              userMessage: { text: "later request" },
+              steps: [
+                { type: "toolCall", message: { type: "ask_user", name: "ask_user" } },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "first request",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-first",
+    });
+    await eventually(async () => {
+      const finished = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-first",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(finished?.state, "finished");
+    });
+    resetCursorLocalClientStateForTests();
+    const observed = await cursorLocalClient().readRequestRun({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      requestId: "prompt-first",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(observed?.state, "finished");
+    assert.equal(observed?.runId, "run-1");
   });
 });

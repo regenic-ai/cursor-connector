@@ -10,6 +10,8 @@ export interface CursorPendingSend {
   text: string;
   cwd?: string;
   model?: string;
+  /** Kernel request id. Kept so a queued follow-up can still be proven later. */
+  idempotencyKey?: string;
 }
 
 type QueueFile = Record<string, CursorPendingSend[]>;
@@ -38,6 +40,7 @@ export function enqueueCursorPendingSend(item: CursorPendingSend): void {
     text,
     ...(item.cwd?.trim() ? { cwd: item.cwd.trim() } : {}),
     ...(item.model?.trim() ? { model: item.model.trim() } : {}),
+    ...(item.idempotencyKey?.trim() ? { idempotencyKey: item.idempotencyKey.trim() } : {}),
   };
   queue[agentId] = [...(queue[agentId] ?? []), next];
   writeQueue(queue);
@@ -116,6 +119,9 @@ function readQueue(): QueueFile {
                 : {}),
               ...(typeof item.model === "string" && item.model.trim()
                 ? { model: item.model.trim() }
+                : {}),
+              ...(typeof item.idempotencyKey === "string" && item.idempotencyKey.trim()
+                ? { idempotencyKey: item.idempotencyKey.trim() }
                 : {}),
             } satisfies CursorPendingSend,
           ];

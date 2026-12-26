@@ -107,7 +107,6 @@ export const cursorAgentDriver: ChannelDriver = {
       create: true,
       await_reply: true,
       list_title: "prompt",
-      create_with_task: true,
       create_mcp: cursorCanAttachMcp(),
       hold_while_working: true,
     };
@@ -134,12 +133,6 @@ export const cursorAgentDriver: ChannelDriver = {
 
   async createThread(installation, _host, env, options) {
     const text = options?.text?.trim();
-    if (!text) {
-      throw new ChannelDriverError(
-        "invalid_config",
-        "Opening a Cursor conversation needs the first task",
-      );
-    }
     try {
       const created = await cursorLocalClient().create({
         apiKey: await resolveCursorApiKey(installation, env),
@@ -148,7 +141,7 @@ export const cursorAgentDriver: ChannelDriver = {
           || configString(installation.config, "cwd")
           || process.cwd(),
         model: cursorModel(installation.config),
-        text,
+        ...(text ? { text } : {}),
         ...(options?.mcp_servers ? { mcpServers: options.mcp_servers } : {}),
       });
       return { source: CURSOR_SOURCE, target: created.agentId };

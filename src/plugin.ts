@@ -67,7 +67,7 @@ export const cursorAgentPlugin = definePlugin<CursorAgentPluginConfig>({
 function historyClient(config: CursorAgentPluginConfig): {
   getAgent(agentId: string): Promise<CursorAgentSummary>;
   getConversation(agentId: string): Promise<CursorConversation>;
-  createRun(agentId: string, text: string): Promise<{ id: string }>;
+  createRun(agentId: string, text: string, idempotencyKey?: string): Promise<{ id: string }>;
   flushPending(agentId: string): Promise<void>;
 } {
   const local = config.local ?? cursorLocalClient();
@@ -77,13 +77,14 @@ function historyClient(config: CursorAgentPluginConfig): {
       local.getAgent({ apiKey: config.api_key, agentId, cwd }),
     getConversation: (agentId) =>
       local.getConversation({ apiKey: config.api_key, agentId, cwd }),
-    createRun: (agentId, text) =>
+    createRun: (agentId, text, idempotencyKey) =>
       local.send({
         apiKey: config.api_key,
         agentId,
         text,
         cwd,
         model: config.model,
+        ...(idempotencyKey?.trim() ? { idempotencyKey: idempotencyKey.trim() } : {}),
       }),
     flushPending: (agentId) =>
       local.flushPending?.({ apiKey: config.api_key, agentId, cwd })
