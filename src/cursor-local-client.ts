@@ -175,7 +175,7 @@ const sdkCursorLocalClient: CursorLocalClient = {
       if (requestId) {
         const replay = await replayBoundRequest(input, requestId);
         if (replay) return replay;
-        markCursorRequestQueued(input.agentId, requestId);
+        markCursorRequestQueued(input.agentId, requestId, input.text);
       }
       try {
         const live = liveRuns.get(input.agentId);
@@ -602,8 +602,9 @@ async function replayBoundRequest(
   input: CursorLocalSendInput,
   requestId: string,
 ): Promise<{ id: string } | undefined> {
+  const text = input.text.trim();
   const pending = listCursorPendingSends(input.agentId)
-    .find((item) => item.idempotencyKey === requestId);
+    .find((item) => item.idempotencyKey === requestId && item.text === text);
   if (pending) return { id: pending.id };
   const binding = readCursorRequestBinding(input.agentId, requestId);
   const runId = latestCursorRequestRunId(input.agentId, requestId);
@@ -611,7 +612,9 @@ async function replayBoundRequest(
   const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
   const native = await readNativeRun(input.agentId, runId, cwd);
   if (native?.state === "running" || native?.state === "queued") {
-    return { id: runId };
+    const boundText = binding?.text ?? liveRuns.get(input.agentId)?.prompt.trim();
+    // The same key with new text is the client-tool follow-up, not a retry.
+    if (!boundText || boundText === text) return { id: runId };
   }
   return undefined;
 }
@@ -708,7 +711,7 @@ function enqueueFollowUp(input: CursorLocalSendInput): { id: string } {
     idempotencyKey: input.idempotencyKey,
   });
   if (input.idempotencyKey?.trim()) {
-    markCursorRequestQueued(input.agentId, input.idempotencyKey);
+    markCursorRequestQueued(input.agentId, input.idempotencyKey, input.text);
   }
   return { id };
 }
@@ -894,6 +897,7 @@ interface LiveRun {
   currentTool?: string;
   toolStartedAt?: string;
   kernelRequestId?: string;
+  sawClientTool?: boolean;
 }
 
 async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
@@ -1173,16 +1177,13 @@ async function requestPausedForClientTool(
 ): Promise<boolean> {
   if (flagged) return true;
   const live = liveRuns.get(agentId);
-  if (live?.id === runId) {
-    // The live follow-up is authoritative. A stale conversation turn must not
-    // reopen a request the later run already finished.
-    if (live.status === "IDLE" && liveUsedClientTool(live)) {
-      markCursorRequestAwaitingFollowUp(agentId, requestId);
-      return true;
-    }
-    return false;
+  if (live?.id === runId && live.status === "IDLE" && liveUsedClientTool(live)) {
+    markCursorRequestAwaitingFollowUp(agentId, requestId);
+    return true;
   }
-  if (await latestTurnUsedClientTool(agentId, cwd)) {
+  const prompt = (live?.id === runId ? live.prompt : undefined)
+    ?? readCursorRequestBinding(agentId, requestId)?.text;
+  if (prompt && await boundTurnUsedClientTool(agentId, cwd, prompt)) {
     markCursorRequestAwaitingFollowUp(agentId, requestId);
     return true;
   }
@@ -1190,18 +1191,43 @@ async function requestPausedForClientTool(
 }
 
 function liveUsedClientTool(live: LiveRun): boolean {
-  return live.tools.some((tool) => clientToolNameOf(tool.name, tool.payload));
+  return live.sawClientTool === true
+    || live.tools.some((tool) => clientToolNameOf(tool.name, tool.payload));
 }
 
-async function latestTurnUsedClientTool(agentId: string, cwd: string): Promise<boolean> {
+async function boundTurnUsedClientTool(
+  agentId: string,
+  cwd: string,
+  prompt: string,
+): Promise<boolean> {
   const messages = mapCursorSdkMessages(await listAgentMessages(agentId, cwd), agentId);
-  let start = 0;
-  for (let index = 0; index < messages.length; index += 1) {
-    if (messages[index]?.type === "user_message") start = index;
-  }
-  return messages.slice(start).some((message) =>
+  const turn = turnMessagesForPrompt(messages, prompt);
+  return turn.some((message) =>
     clientToolNameOf(message.text, message.payload) || payloadHasWaitingStatus(message.payload),
   );
+}
+
+function turnMessagesForPrompt(
+  messages: ReturnType<typeof mapCursorSdkMessages>,
+  prompt: string,
+): ReturnType<typeof mapCursorSdkMessages> {
+  const target = prompt.trim();
+  if (!target) return [];
+  let start = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index]?.type === "user_message" && (messages[index]?.text ?? "").trim() === target) {
+      start = index;
+    }
+  }
+  if (start < 0) return [];
+  let end = messages.length;
+  for (let index = start + 1; index < messages.length; index += 1) {
+    if (messages[index]?.type === "user_message") {
+      end = index;
+      break;
+    }
+  }
+  return messages.slice(start, end);
 }
 
 function clientToolNameOf(name: string | undefined, payload: unknown): boolean {
@@ -1544,6 +1570,9 @@ function applyStreamEvent(state: LiveRun, event: unknown): void {
   }
   if (type !== "tool_call") {
     return;
+  }
+  if (clientToolNameOf(stringOf(object.name), object)) {
+    state.sawClientTool = true;
   }
   const callId = stringOf(object.call_id) ?? stringOf(object.callId);
   if (!callId) {

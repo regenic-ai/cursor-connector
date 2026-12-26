@@ -9,6 +9,8 @@ export interface CursorRequestBinding {
   queued: boolean;
   /** The latest bound run ended for a client tool; the same request still needs the follow-up. */
   awaitingFollowUp: boolean;
+  /** Text of the latest send accepted for this request. */
+  text?: string;
 }
 
 type AgentBindings = Record<string, CursorRequestBinding>;
@@ -25,18 +27,20 @@ export function setCursorRequestRunsPathForTests(path?: string): void {
   fileOverride = path;
 }
 
-export function markCursorRequestQueued(agentId: string, requestId: string): void {
+export function markCursorRequestQueued(agentId: string, requestId: string, text?: string): void {
   const agent = agentId.trim();
   const request = requestId.trim();
   if (!agent || !request) return;
   const map = readMap();
   const current = map[agent]?.[request];
+  const nextText = text?.trim() || current?.text;
   map[agent] = {
     ...(map[agent] ?? {}),
     [request]: {
       runIds: current?.runIds ?? [],
       queued: true,
       awaitingFollowUp: current?.awaitingFollowUp === true,
+      ...(nextText ? { text: nextText } : {}),
     },
   };
   writeMap(map);
@@ -54,7 +58,12 @@ export function bindCursorRequestRun(agentId: string, requestId: string, runId: 
     : [...(current?.runIds ?? []), run];
   map[agent] = {
     ...(map[agent] ?? {}),
-    [request]: { runIds, queued: false, awaitingFollowUp: false },
+    [request]: {
+      runIds,
+      queued: false,
+      awaitingFollowUp: false,
+      ...(current?.text ? { text: current.text } : {}),
+    },
   };
   writeMap(map);
 }
@@ -71,6 +80,7 @@ export function markCursorRequestAwaitingFollowUp(agentId: string, requestId: st
       runIds: current?.runIds ?? [],
       queued: current?.queued === true,
       awaitingFollowUp: true,
+      ...(current?.text ? { text: current.text } : {}),
     },
   };
   writeMap(map);
@@ -98,6 +108,7 @@ export function abandonCursorRequestSend(agentId: string, requestId: string): vo
       runIds: current.runIds,
       queued: false,
       awaitingFollowUp: current.awaitingFollowUp,
+      ...(current.text ? { text: current.text } : {}),
     },
   };
   writeMap(map);
@@ -113,6 +124,7 @@ export function readCursorRequestBinding(
     runIds: [...binding.runIds],
     queued: binding.queued,
     awaitingFollowUp: binding.awaitingFollowUp,
+    ...(binding.text ? { text: binding.text } : {}),
   };
 }
 
@@ -144,14 +156,21 @@ function readMap(): MapFile {
             if (!requestId.trim() || !binding || typeof binding !== "object" || Array.isArray(binding)) {
               return [];
             }
-            const row = binding as { runIds?: unknown; queued?: unknown; awaitingFollowUp?: unknown };
+            const row = binding as {
+              runIds?: unknown;
+              queued?: unknown;
+              awaitingFollowUp?: unknown;
+              text?: unknown;
+            };
             const runIds = Array.isArray(row.runIds)
               ? row.runIds.flatMap((item) => typeof item === "string" && item.trim() ? [item.trim()] : [])
               : [];
+            const text = typeof row.text === "string" && row.text.trim() ? row.text.trim() : undefined;
             return [[requestId.trim(), {
               runIds,
               queued: row.queued === true,
               awaitingFollowUp: row.awaitingFollowUp === true,
+              ...(text ? { text } : {}),
             } satisfies CursorRequestBinding]];
           }),
         );
