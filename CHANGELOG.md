@@ -2,6 +2,8 @@
 
 ## [0.1.9] - 2026-12-26
 
+包名改为 `@regenic-ai/cursor-connector`，和助手同一发布账号。旧名 `@regenicapi/cursor-connector` 记在 `legacyIds` 里，已安装记录仍能对上。
+
 执行器按内核请求核对 Cursor 原生 run。会话结束或最后一段助手文字不再当作这次请求已经完成。
 
 内核请求 id 记在对应的 Cursor run 上。本机 SDK 会自己生成 `requestId`，不能把它当成内核请求。忙时排队的后续消息保留这把键，空闲后再发。
