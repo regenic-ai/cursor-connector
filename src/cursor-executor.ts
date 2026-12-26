@@ -214,18 +214,39 @@ export const cursorTaskExecutor: TaskExecutor = {
     }
     const prompts = await ctx.listPrompts(thread);
     const transcript = await ctx.readTranscript(sysoutId);
+    const agent = await cursorLocalClient().getAgent({
+      apiKey: await cursorCancelApiKey(ctx),
+      agentId: thread.target,
+    }).catch(() => undefined);
+    const progress = agent ? cursorProgress(agent) : undefined;
+    const request = promptRequestIdOf(run.checkpoint);
+    if (agent?.status === "ERROR" && transcript?.turn?.state !== "ended" && !request) {
+      const reason = agent.error?.trim() || "error";
+      return withProgress({
+        external_run_id: sysoutId,
+        agent_thread_id: sysoutId,
+        status: "failed",
+        request_closed: true,
+        result: { summary: reason, kind: "error", reason },
+        transcript: {
+          kind: "system",
+          text: reason,
+          turn: { state: "ended", ok: false, reason },
+        },
+        ...(prompts.length ? { prompts } : {}),
+      }, progress);
+    }
     const observed = handleFromWait(waitFromAbsentee({ prompts, transcript }), {
       external_run_id: sysoutId,
       sysout_id: sysoutId,
     });
     const handle = prompts.length === 0 ? { ...observed, prompts: undefined } : observed;
-    const request = promptRequestIdOf(run.checkpoint);
     if (!request || handle.status === "waiting_human") {
-      return handle;
+      return withProgress(handle, progress);
     }
     const close = await readCursorRequestClose(thread.target, request, ctx).catch(() => undefined);
     if (close?.status === "completed" && "summary" in close && close.summary !== "QUIET") {
-      return {
+      return withProgress({
         external_run_id: sysoutId,
         agent_thread_id: sysoutId,
         status: "completed",
@@ -233,10 +254,14 @@ export const cursorTaskExecutor: TaskExecutor = {
         result: { summary: close.summary, kind: "message" },
         prompts: [],
         transcript: { kind: "assistant", text: close.summary },
-      };
+      }, progress);
     }
-    if (close) return closedHandle(sysoutId, close);
-    return handle;
+    if (close) return withProgress(closedHandle(sysoutId, close), progress);
+    if (agent?.status === "ERROR" && transcript?.turn?.state !== "ended") {
+      const reason = agent.error?.trim() || "error";
+      return withProgress(closedHandle(sysoutId, { status: "failed", reason }), progress);
+    }
+    return withProgress(handle, progress);
   },
 };
 
@@ -307,6 +332,30 @@ function closeResult(close: CursorTurnClose): NonNullable<ExecutorRunHandle["res
     return { summary: close.reason, kind: "error", reason: close.reason };
   }
   return { summary: "summary" in close ? close.summary : "", kind: "message" };
+}
+
+function cursorProgress(agent: {
+  lastProgressAt?: string;
+  updatedAt?: string;
+  currentTool?: string;
+  toolStartedAt?: string;
+  ownerAlive?: boolean;
+}) {
+  const last = agent.lastProgressAt ?? agent.updatedAt;
+  if (!last && !agent.currentTool && agent.ownerAlive !== false) return undefined;
+  return {
+    ...(last ? { last_progress_at: last } : {}),
+    ...(agent.currentTool ? { current_tool: agent.currentTool } : {}),
+    ...(agent.toolStartedAt ? { tool_started_at: agent.toolStartedAt } : {}),
+    ...(agent.ownerAlive === false ? { owner_alive: false } : {}),
+  };
+}
+
+function withProgress(
+  handle: ExecutorRunHandle,
+  progress: ExecutorRunHandle["progress"],
+): ExecutorRunHandle {
+  return progress ? { ...handle, progress } : handle;
 }
 
 async function cursorCancelApiKey(ctx: ExecutorContext): Promise<string> {

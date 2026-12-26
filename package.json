@@ -1,6 +1,6 @@
 {
   "name": "@regenicapi/cursor-connector",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
