@@ -1,6 +1,6 @@
 {
   "name": "@regenicapi/cursor-connector",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Open a local Cursor agent from the Regenic inbox.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -45,8 +45,8 @@
       "zh": "会使用你发送给 Cursor 的对话和任务内容。"
     },
     "releaseSummaries": {
-      "en": "Lets Cursor call client tools, keeps tool and thinking activity, and reports the native failure detail.",
-      "zh": "允许 Cursor 调用客户端工具，保留工具和思考活动，并报告原生失败原因。"
+      "en": "Reports the tool Cursor is actually running, and stops a hung cancel so the next message can reconnect.",
+      "zh": "报告 Cursor 正在调用的工具，并在取消卡住时停掉这一轮，让下一条消息可以重连。"
     },
     "purpose": "tools",
     "connectionMode": "any",
