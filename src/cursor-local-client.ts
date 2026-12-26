@@ -12,11 +12,14 @@ import {
   prependCursorPendingSend,
 } from "./cursor-pending-sends";
 import {
+  abandonCursorRequestSend,
   bindCursorRequestRun,
   latestCursorRequestRunId,
+  markCursorRequestAwaitingFollowUp,
   markCursorRequestQueued,
   readCursorRequestBinding,
 } from "./cursor-request-runs";
+import { isCursorClientToolName } from "./cursor-context";
 import { ensureCursorSdkPlatformBinaries } from "./cursor-sdk-binaries";
 import {
   clearCursorAgentError,
@@ -174,40 +177,45 @@ const sdkCursorLocalClient: CursorLocalClient = {
         if (replay) return replay;
         markCursorRequestQueued(input.agentId, requestId);
       }
-      const live = liveRuns.get(input.agentId);
-      if (isBusyStatus(live?.status)) {
-        return enqueueFollowUp(input);
-      }
-      const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
-      const info = await inspectAgent(input.agentId, cwd);
-      // A RUNNING row with no live pump is the previous turn the SDK never closed.
-      // Queueing behind it would leave the next message waiting forever.
-      const stuck = abandonedRuns.has(input.agentId)
-        || (isBusyStatus(info.status) && info.ownerAlive === false);
-      if (isBusyStatus(info.status) && !stuck) {
-        return enqueueFollowUp(input);
-      }
-      if (stuck) {
-        await releaseStuckRun(input.agentId, cwd);
-      }
       try {
-        return await sendBound(input, cwd, requestId);
-      } catch (error) {
-        if (!isAgentBusy(error)) throw error;
-        if (!stuck) return enqueueFollowUp(input);
-        await releaseStuckRun(input.agentId, cwd);
+        const live = liveRuns.get(input.agentId);
+        if (isBusyStatus(live?.status)) {
+          return enqueueFollowUp(input);
+        }
+        const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
+        const info = await inspectAgent(input.agentId, cwd);
+        // A RUNNING row with no live pump is the previous turn the SDK never closed.
+        // Queueing behind it would leave the next message waiting forever.
+        const stuck = abandonedRuns.has(input.agentId)
+          || (isBusyStatus(info.status) && info.ownerAlive === false);
+        if (isBusyStatus(info.status) && !stuck) {
+          return enqueueFollowUp(input);
+        }
+        if (stuck) {
+          await releaseStuckRun(input.agentId, cwd);
+        }
         try {
           return await sendBound(input, cwd, requestId);
-        } catch (retryError) {
-          if (isAgentBusy(retryError)) {
-            throw new CursorApiError(
-              "Cursor is still busy after reconnect",
-              409,
-              "send_failed",
-            );
+        } catch (error) {
+          if (!isAgentBusy(error)) throw error;
+          if (!stuck) return enqueueFollowUp(input);
+          await releaseStuckRun(input.agentId, cwd);
+          try {
+            return await sendBound(input, cwd, requestId);
+          } catch (retryError) {
+            if (isAgentBusy(retryError)) {
+              throw new CursorApiError(
+                "Cursor is still busy after reconnect",
+                409,
+                "send_failed",
+              );
+            }
+            throw retryError;
           }
-          throw retryError;
         }
+      } catch (error) {
+        if (requestId) abandonCursorRequestSend(input.agentId, requestId);
+        throw error;
       }
     });
   },
@@ -319,7 +327,17 @@ const sdkCursorLocalClient: CursorLocalClient = {
       const runId = latestCursorRequestRunId(input.agentId, requestId);
       if (!runId) return undefined;
       const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
-      return readNativeRun(input.agentId, runId, cwd);
+      const native = await readNativeRun(input.agentId, runId, cwd);
+      if (native.state === "finished" && await requestPausedForClientTool(
+        input.agentId,
+        requestId,
+        runId,
+        cwd,
+        binding?.awaitingFollowUp === true,
+      )) {
+        return { state: "queued", runId };
+      }
+      return native;
     });
   },
 
@@ -588,9 +606,6 @@ async function replayBoundRequest(
     .find((item) => item.idempotencyKey === requestId);
   if (pending) return { id: pending.id };
   const binding = readCursorRequestBinding(input.agentId, requestId);
-  if (binding?.queued && binding.runIds.length === 0) {
-    return { id: requestId };
-  }
   const runId = latestCursorRequestRunId(input.agentId, requestId);
   if (!runId || binding?.queued) return undefined;
   const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
@@ -721,6 +736,7 @@ async function flushOnePendingUnlocked(
     const runId = idOf(run);
     if (next.idempotencyKey?.trim() && runId) {
       bindCursorRequestRun(agentId, next.idempotencyKey, runId);
+      noteClientToolPause(agentId, next.idempotencyKey, runId);
     }
   } catch (error) {
     prependCursorPendingSend(next);
@@ -775,6 +791,9 @@ async function sendPrompt(
     cwd: extras?.cwd,
     model,
     lastProgressAt: new Date().toISOString(),
+    ...(extras?.idempotencyKey?.trim()
+      ? { kernelRequestId: extras.idempotencyKey.trim() }
+      : {}),
   };
   abandonedRuns.delete(agentId);
   const previous = liveRuns.get(agentId);
@@ -874,6 +893,7 @@ interface LiveRun {
   lastProgressAt?: string;
   currentTool?: string;
   toolStartedAt?: string;
+  kernelRequestId?: string;
 }
 
 async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
@@ -894,6 +914,7 @@ async function pumpRun(run: unknown, state: LiveRun): Promise<void> {
     if (state.status === "ACTIVE") {
       state.status = "IDLE";
     }
+    noteClientToolPause(state.agentId, state.kernelRequestId, state.id);
     notifyLive(state);
     void flushAfterPump(state);
   } catch (error) {
@@ -1121,8 +1142,91 @@ async function sendBound(
   requestId?: string,
 ): Promise<{ id: string }> {
   const sent = await sendOnce(input, cwd);
-  if (requestId) bindCursorRequestRun(input.agentId, requestId, sent.id);
+  if (requestId) {
+    bindCursorRequestRun(input.agentId, requestId, sent.id);
+    noteClientToolPause(input.agentId, requestId, sent.id);
+  }
   return sent;
+}
+
+function noteClientToolPause(
+  agentId: string,
+  requestId: string | undefined,
+  runId: string | undefined,
+): void {
+  const request = requestId?.trim();
+  const run = runId?.trim();
+  if (!request || !run) return;
+  const live = liveRuns.get(agentId);
+  if (!live || live.id !== run || live.status !== "IDLE" || !liveUsedClientTool(live)) {
+    return;
+  }
+  markCursorRequestAwaitingFollowUp(agentId, request);
+}
+
+async function requestPausedForClientTool(
+  agentId: string,
+  requestId: string,
+  runId: string,
+  cwd: string,
+  flagged: boolean,
+): Promise<boolean> {
+  if (flagged) return true;
+  const live = liveRuns.get(agentId);
+  if (live?.id === runId) {
+    // The live follow-up is authoritative. A stale conversation turn must not
+    // reopen a request the later run already finished.
+    if (live.status === "IDLE" && liveUsedClientTool(live)) {
+      markCursorRequestAwaitingFollowUp(agentId, requestId);
+      return true;
+    }
+    return false;
+  }
+  if (await latestTurnUsedClientTool(agentId, cwd)) {
+    markCursorRequestAwaitingFollowUp(agentId, requestId);
+    return true;
+  }
+  return false;
+}
+
+function liveUsedClientTool(live: LiveRun): boolean {
+  return live.tools.some((tool) => clientToolNameOf(tool.name, tool.payload));
+}
+
+async function latestTurnUsedClientTool(agentId: string, cwd: string): Promise<boolean> {
+  const messages = mapCursorSdkMessages(await listAgentMessages(agentId, cwd), agentId);
+  let start = 0;
+  for (let index = 0; index < messages.length; index += 1) {
+    if (messages[index]?.type === "user_message") start = index;
+  }
+  return messages.slice(start).some((message) =>
+    clientToolNameOf(message.text, message.payload) || payloadHasWaitingStatus(message.payload),
+  );
+}
+
+function clientToolNameOf(name: string | undefined, payload: unknown): boolean {
+  if (isCursorClientToolName(name)) return true;
+  const object = asObject(payload);
+  const args = asObject(object.args);
+  const nested = asObject(object.message ?? object.toolCall ?? object.tool_call);
+  const nestedArgs = asObject(nested.args);
+  return [
+    stringOf(object.toolName),
+    stringOf(args.toolName),
+    stringOf(object.name),
+    stringOf(nested.toolName),
+    stringOf(nestedArgs.toolName),
+    stringOf(nested.name),
+    stringOf(nested.type),
+  ].some((candidate) => isCursorClientToolName(candidate));
+}
+
+function payloadHasWaitingStatus(payload: unknown): boolean {
+  try {
+    return /"status"\s*:\s*"waiting"/.test(JSON.stringify(payload));
+  } catch {
+    return false;
+  }
 }
 
 async function releaseStuckRun(agentId: string, cwd: string): Promise<void> {

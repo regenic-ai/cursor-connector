@@ -7,6 +7,8 @@ const MAP_FILE = join(homedir(), ".regenic", "cursor-request-runs.json");
 export interface CursorRequestBinding {
   runIds: string[];
   queued: boolean;
+  /** The latest bound run ended for a client tool; the same request still needs the follow-up. */
+  awaitingFollowUp: boolean;
 }
 
 type AgentBindings = Record<string, CursorRequestBinding>;
@@ -34,6 +36,7 @@ export function markCursorRequestQueued(agentId: string, requestId: string): voi
     [request]: {
       runIds: current?.runIds ?? [],
       queued: true,
+      awaitingFollowUp: current?.awaitingFollowUp === true,
     },
   };
   writeMap(map);
@@ -51,7 +54,51 @@ export function bindCursorRequestRun(agentId: string, requestId: string, runId: 
     : [...(current?.runIds ?? []), run];
   map[agent] = {
     ...(map[agent] ?? {}),
-    [request]: { runIds, queued: false },
+    [request]: { runIds, queued: false, awaitingFollowUp: false },
+  };
+  writeMap(map);
+}
+
+export function markCursorRequestAwaitingFollowUp(agentId: string, requestId: string): void {
+  const agent = agentId.trim();
+  const request = requestId.trim();
+  if (!agent || !request) return;
+  const map = readMap();
+  const current = map[agent]?.[request];
+  map[agent] = {
+    ...(map[agent] ?? {}),
+    [request]: {
+      runIds: current?.runIds ?? [],
+      queued: current?.queued === true,
+      awaitingFollowUp: true,
+    },
+  };
+  writeMap(map);
+}
+
+/** A send that never bound a run must not stay accepted under the same request id. */
+export function abandonCursorRequestSend(agentId: string, requestId: string): void {
+  const agent = agentId.trim();
+  const request = requestId.trim();
+  if (!agent || !request) return;
+  const map = readMap();
+  const current = map[agent]?.[request];
+  if (!current) return;
+  if (current.runIds.length === 0) {
+    const rest = { ...(map[agent] ?? {}) };
+    delete rest[request];
+    if (Object.keys(rest).length === 0) delete map[agent];
+    else map[agent] = rest;
+    writeMap(map);
+    return;
+  }
+  map[agent] = {
+    ...(map[agent] ?? {}),
+    [request]: {
+      runIds: current.runIds,
+      queued: false,
+      awaitingFollowUp: current.awaitingFollowUp,
+    },
   };
   writeMap(map);
 }
@@ -62,7 +109,11 @@ export function readCursorRequestBinding(
 ): CursorRequestBinding | undefined {
   const binding = readMap()[agentId.trim()]?.[requestId.trim()];
   if (!binding) return undefined;
-  return { runIds: [...binding.runIds], queued: binding.queued };
+  return {
+    runIds: [...binding.runIds],
+    queued: binding.queued,
+    awaitingFollowUp: binding.awaitingFollowUp,
+  };
 }
 
 export function latestCursorRequestRunId(agentId: string, requestId: string): string | undefined {
@@ -93,11 +144,15 @@ function readMap(): MapFile {
             if (!requestId.trim() || !binding || typeof binding !== "object" || Array.isArray(binding)) {
               return [];
             }
-            const row = binding as { runIds?: unknown; queued?: unknown };
+            const row = binding as { runIds?: unknown; queued?: unknown; awaitingFollowUp?: unknown };
             const runIds = Array.isArray(row.runIds)
               ? row.runIds.flatMap((item) => typeof item === "string" && item.trim() ? [item.trim()] : [])
               : [];
-            return [[requestId.trim(), { runIds, queued: row.queued === true } satisfies CursorRequestBinding]];
+            return [[requestId.trim(), {
+              runIds,
+              queued: row.queued === true,
+              awaitingFollowUp: row.awaitingFollowUp === true,
+            } satisfies CursorRequestBinding]];
           }),
         );
         return Object.keys(requests).length > 0 ? [[agentId.trim(), requests]] : [];

@@ -18,6 +18,24 @@ const CLIENT_TOOL_NAMES = new Set([
   "stay_quiet",
 ]);
 
+/** Cursor may report the bare tool name or an MCP-prefixed one. */
+export function isCursorClientToolName(name: string | undefined): boolean {
+  const trimmed = name?.trim();
+  if (!trimmed) return false;
+  if (CLIENT_TOOL_NAMES.has(trimmed)) return true;
+  for (const tool of CLIENT_TOOL_NAMES) {
+    if (
+      trimmed.endsWith(`_${tool}`)
+      || trimmed.endsWith(`.${tool}`)
+      || trimmed.endsWith(`/${tool}`)
+      || trimmed.endsWith(`:${tool}`)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const SCHEDULE_WRITE_TOOLS = new Set([
   "create_schedule",
   "update_schedule",

@@ -4,6 +4,7 @@ const {
   cursorClientToolInstruction,
   cursorContextMcpServers,
   cursorScheduleInstruction,
+  isCursorClientToolName,
   listCursorContextTools,
 } = require("../dist/cursor-context");
 
@@ -45,5 +46,11 @@ describe("cursor context tools", () => {
     assert.deepEqual(tools, { names: [], schedule: false, client: false });
     assert.equal(cursorClientToolInstruction({ tools }), "");
     assert.match(cursorScheduleInstruction({ tools }), /unavailable/);
+  });
+
+  it("recognizes bare and MCP-prefixed client tool names", () => {
+    assert.equal(isCursorClientToolName("ask_user"), true);
+    assert.equal(isCursorClientToolName("mcp_regenic-context_send_message"), true);
+    assert.equal(isCursorClientToolName("glob"), false);
   });
 });

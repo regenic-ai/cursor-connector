@@ -40,7 +40,11 @@ function fakeSdk(options = {}) {
         async wait() {
           await waitGate;
         },
-        async *stream() {},
+        async *stream() {
+          if (typeof options.streamImpl === "function") {
+            yield* options.streamImpl(text, sends.length);
+          }
+        },
       };
     },
   };
@@ -61,7 +65,7 @@ function fakeSdk(options = {}) {
       },
       messages: {
         async list() {
-          return [];
+          return options.messages ?? [];
         },
       },
     },
@@ -263,5 +267,105 @@ describe("cursor follow-up queue", () => {
       cwd: "/tmp/ws",
     });
     assert.equal(proven?.runId, "run-2");
+  });
+
+  it("retries the same request after a send fails before any run is bound", async () => {
+    let attempts = 0;
+    const sdk = fakeSdk({
+      async sendImpl() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("network down");
+        }
+        return {
+          id: "run-retry",
+          async wait() {},
+          async *stream() {},
+        };
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await assert.rejects(
+      () => cursorLocalClient().send({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        text: "first try",
+        cwd: "/tmp/ws",
+        idempotencyKey: "prompt-retry",
+      }),
+      /network down/,
+    );
+    const receipt = await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "first try",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-retry",
+    });
+    assert.equal(receipt.id, "run-retry");
+    assert.equal(sdk.sends.length, 2);
+    const observed = await cursorLocalClient().readRequestRun({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      requestId: "prompt-retry",
+      cwd: "/tmp/ws",
+    });
+    assert.equal(observed?.runId, "run-retry");
+  });
+
+  it("keeps the request open after a client tool ends the native run", async () => {
+    const sdk = fakeSdk({
+      streamImpl: async function* streamImpl(_text, attempt) {
+        if (attempt === 1) {
+          yield {
+            type: "tool_call",
+            call_id: "call-ask",
+            name: "mcp",
+            status: "completed",
+            args: { toolName: "ask_user" },
+          };
+        }
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await eventually(async () => {
+      const paused = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-tool",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(paused?.state, "queued");
+    });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "tool result",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await eventually(async () => {
+      const proven = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-tool",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(proven?.state, "finished");
+      assert.equal(proven?.runId, "run-2");
+    });
   });
 });

@@ -510,4 +510,45 @@ describe("cursorTaskExecutor", () => {
       setCursorLocalClientForTests();
     }
   });
+
+  it("does not prove a request while a client-tool follow-up is still outstanding", async () => {
+    setCursorLocalClientForTests({
+      async create() {
+        throw new Error("unused");
+      },
+      async send() {
+        throw new Error("unused");
+      },
+      async getAgent() {
+        return { id: "agent-1", status: "IDLE" };
+      },
+      async getConversation() {
+        return { id: "agent-1", messages: [] };
+      },
+      async readRequestRun() {
+        return { state: "queued", runId: "run-tool" };
+      },
+    });
+    try {
+      const handle = await cursorTaskExecutor.status(
+        {
+          id: "run-1",
+          status: "running",
+          agent_thread_id: "cursor:agent-1",
+          checkpoint: { prompt_request_id: "prompt-1" },
+        },
+        ctx({
+          readTranscript: async () => ({
+            kind: "assistant",
+            text: "先问一下用户",
+            turn: { state: "ended", ok: true },
+          }),
+        }),
+      );
+      assert.equal(handle.output_proven, undefined);
+      assert.equal(handle.request_closed, undefined);
+    } finally {
+      setCursorLocalClientForTests();
+    }
+  });
 });
