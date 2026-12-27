@@ -3,6 +3,15 @@ const { describe, it } = require("node:test");
 const { mapCursorSdkMessages } = require("../dist/cursor-local-client");
 
 describe("mapCursorSdkMessages", () => {
+  it("preserves tool names when saved SDK steps replace streaming events", () => {
+    const items = mapCursorSdkMessages([{ type: "user", agent_id: "agent-one", uuid: "agent-one:1",
+      message: { agentConversationTurn: { userMessage: { text: "go" }, steps: [
+        { toolCall: { readToolCall: { args: { path: "example" } } } },
+        { toolCall: { mcpToolCall: { args: { name: "regenic-context-ask_user" } } } },
+      ] } },
+    }]);
+    assert.deepEqual(items.filter(item => item.type === "toolCall").map(item => item.text), ["read", "ask_user"]);
+  });
   it("reads SDK Agent.messages.list envelopes, not Cloud Agent user_message rows", () => {
     const mapped = mapCursorSdkMessages([
       {
@@ -533,7 +542,7 @@ describe("cursor local client session state", () => {
         text: "start",
       });
       const started = Date.now();
-      await cursorLocalClient().cancel({ agentId: AGENT_ID });
+      await assert.rejects(cursorLocalClient().cancel({ agentId: AGENT_ID }), /尚未确认停止/);
       assert.ok(Date.now() - started < 1500);
       const stopped = await cursorLocalClient().getAgent({
         apiKey: "key-1",
