@@ -114,6 +114,28 @@ describe("cursor follow-up queue", () => {
     setCursorAgentStateForTests({});
   });
 
+  it("consumes a newly created reservation once and cancels only the queued request", async () => {
+    const sdk = fakeSdk({ status: "ACTIVE", hangWait: true });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({});
+    const client = cursorLocalClient();
+    const base = { apiKey: "key", cwd: "/tmp/ws" };
+    const { agentId } = await client.create(base);
+    const send = key => client.send({ ...base, agentId, text: key, idempotencyKey: key });
+    await send("initial");
+    await send("cancel-me");
+    await send("keep");
+    assert.deepEqual(sdk.sends.map(s => s.text), ["initial"]);
+    assert.equal((await client.readRequestRun({ ...base, agentId, requestId: "initial" })).state, "running");
+    await assert.rejects(client.cancel({ agentId, requestId: "unknown" }), /another request/);
+    await client.cancel({ agentId, requestId: "cancel-me" });
+    assert.deepEqual(listCursorPendingSends(agentId).map(p => p.text), ["keep"]);
+    sdk.releaseWait();
+    await eventually(() => assert.deepEqual(sdk.sends.map(s => s.text), ["initial", "keep"]));
+  });
+
   it("queues a follow-up when inspect says ACTIVE and does not resume or send", async () => {
     const sdk = fakeSdk({ status: "ACTIVE" });
     setCursorSdkModuleForTests(sdk);

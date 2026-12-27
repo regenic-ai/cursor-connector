@@ -76,6 +76,19 @@ export function dequeueCursorPendingSend(agentId: string): CursorPendingSend | u
   return first;
 }
 
+/** Called under the agent lock, before a poll can flush the cancelled request. */
+export function removeCursorPendingRequest(agentId: string, requestId: string): boolean {
+  const queue = readQueue();
+  const key = agentId.trim();
+  const items = queue[key] ?? [];
+  const kept = items.filter(item => item.idempotencyKey !== requestId);
+  if (kept.length === items.length) return false;
+  if (kept.length) queue[key] = kept;
+  else delete queue[key];
+  writeQueue(queue);
+  return true;
+}
+
 export function listCursorPendingSends(agentId: string): CursorPendingSend[] {
   return [...(readQueue()[agentId.trim()] ?? [])];
 }

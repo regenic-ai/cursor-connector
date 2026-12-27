@@ -44,7 +44,9 @@ export const cursorTaskExecutor: TaskExecutor = {
       start: true,
       resume: true,
       status: true,
-      steer: true,
+      // Local SDK send starts another turn. Let the common scheduler queue
+      // it instead of racing an outstanding client-tool response.
+      steer: false,
       continue: true,
       cancel: true,
       mcp: cursorCanAttachMcp(),
@@ -179,6 +181,7 @@ export const cursorTaskExecutor: TaskExecutor = {
       throw new Error("Cursor executor cannot cancel this session");
     }
     await cancel({
+      requestId: promptRequestIdOf(run.checkpoint),
       apiKey: await cursorCancelApiKey(ctx),
       agentId: thread.target,
     });

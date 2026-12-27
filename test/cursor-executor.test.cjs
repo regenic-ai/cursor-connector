@@ -28,6 +28,7 @@ describe("cursorTaskExecutor", () => {
     assert.equal(cursorTaskExecutor.capabilities().mcp, true);
     assert.equal(cursorTaskExecutor.capabilities().wait, true);
     assert.equal(cursorTaskExecutor.capabilities().cancel, true);
+    assert.equal(cursorTaskExecutor.capabilities().steer, false);
     assert.equal(cursorTaskExecutor.capabilities().output_proven, false);
     assert.equal(typeof cursorTaskExecutor.cancel, "function");
   });

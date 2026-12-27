@@ -1,3 +1,4 @@
+import { WORK_CONTEXT_MCP_SERVER } from "@regenic/connector-contract";
 import { randomUUID } from "node:crypto";
 import { CursorApiError, type CursorAgentSummary, type CursorConversation } from "./cursor-api-client";
 import {
@@ -10,6 +11,7 @@ import {
   enqueueCursorPendingSend,
   listCursorPendingSends,
   prependCursorPendingSend,
+  removeCursorPendingRequest,
 } from "./cursor-pending-sends";
 import {
   abandonCursorRequestSend,
@@ -79,6 +81,7 @@ export interface CursorRequestRun {
 }
 
 export interface CursorLocalCancelInput {
+  requestId?: string;
   apiKey?: string;
   agentId: string;
   cwd?: string;
@@ -105,7 +108,7 @@ export interface CursorLocalClient {
 
 let injected: CursorLocalClient | undefined;
 let sdkModuleOverride: SdkModule | undefined;
-const liveAgents = new Map<string, { agent: Record<string, unknown>; cwd: string; createdAt: string }>();
+const liveAgents = new Map<string, { initialSend?: boolean; agent: Record<string, unknown>; cwd: string; createdAt: string }>();
 const liveRuns = new Map<string, LiveRun>();
 /** Runs this process stopped locally after the SDK cancel did not return. */
 const abandonedRuns = new Map<string, { runId?: string; reason: string }>();
@@ -155,6 +158,10 @@ const sdkCursorLocalClient: CursorLocalClient = {
     }
     const text = input.text?.trim();
     if (!text) {
+      // Agent.create reserves a turn consumed by the first send on this exact
+      // instance. A busy snapshot here describes our own reservation.
+      const cached = liveAgents.get(agentId);
+      if (cached?.agent === agent) cached.initialSend = true;
       return { agentId };
     }
     const run = await withCursorAgentLock(agentId, () =>
@@ -183,6 +190,16 @@ const sdkCursorLocalClient: CursorLocalClient = {
           return enqueueFollowUp(input);
         }
         const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
+        const cached = liveAgents.get(input.agentId);
+        if (cached?.initialSend) {
+          cached.initialSend = false;
+          try {
+            return await sendBound(input, cwd, requestId);
+          } catch (error) {
+            if (!isAgentBusy(error)) throw error;
+            return enqueueFollowUp(input);
+          }
+        }
         const info = await inspectAgent(input.agentId, cwd);
         // A RUNNING row with no live pump is the previous turn the SDK never closed.
         // Queueing behind it would leave the next message waiting forever.
@@ -345,9 +362,20 @@ const sdkCursorLocalClient: CursorLocalClient = {
     return withCursorAgentLock(input.agentId, async () => {
       const live = liveRuns.get(input.agentId);
       const cwd = resolveCursorAgentCwd(input.agentId, input.cwd ?? liveAgents.get(input.agentId)?.cwd);
+      const request = input.requestId?.trim();
+      if (request && removeCursorPendingRequest(input.agentId, request)) {
+        abandonCursorRequestSend(input.agentId, request);
+        // A queued follow-up may be behind a different, still running request.
+        if (live?.kernelRequestId !== request) return;
+      }
+      // After a restart the newest run on the thread may belong to another request.
+      const target = request ? latestCursorRequestRunId(input.agentId, request) : undefined;
+      if (request && (!target || (live && live.id !== target))) {
+        throw new CursorApiError("The active run belongs to another request", 409, "send_failed");
+      }
       let finished = false;
       try {
-        finished = await cancelSdkRun(input.agentId, cwd, live);
+        finished = await cancelSdkRun(input.agentId, cwd, live, target);
       } catch (error) {
         abandonRun(input.agentId, live?.id, "cancelled");
         await dropCachedAgent(input.agentId);
@@ -355,10 +383,11 @@ const sdkCursorLocalClient: CursorLocalClient = {
       }
       const reason = finished
         ? live?.errorText || "cancelled"
-        : "执行器取消没有返回，这一轮已停止。";
+        : "执行器取消没有返回，尚未确认停止。";
       abandonRun(input.agentId, live?.id, reason);
       if (!finished) {
         await dropCachedAgent(input.agentId);
+        throw new CursorApiError(reason, 504, "send_failed");
       }
     });
   },
@@ -1056,6 +1085,7 @@ async function cancelSdkRun(
   agentId: string,
   cwd: string,
   live: LiveRun | undefined,
+  target?: string,
 ): Promise<boolean> {
   const handle = live?.run;
   const work = (async () => {
@@ -1064,7 +1094,7 @@ async function cancelSdkRun(
       return;
     }
     const { Agent } = await loadSdk();
-    const runId = live?.id ?? await latestLocalRunId(agentId, cwd);
+    const runId = target ?? live?.id ?? await latestLocalRunId(agentId, cwd);
     if (!runId || typeof Agent.cancelRun !== "function") {
       throw new CursorApiError("Cursor run cannot be cancelled", 501, "send_failed");
     }
@@ -1260,7 +1290,7 @@ async function releaseStuckRun(agentId: string, cwd: string): Promise<void> {
   abandonRun(
     agentId,
     liveRuns.get(agentId)?.id,
-    finished ? "cancelled" : "执行器取消没有返回，这一轮已停止。",
+    finished ? "cancelled" : "执行器取消没有返回，尚未确认停止。",
   );
   await dropCachedAgent(agentId);
 }
@@ -1580,7 +1610,7 @@ function applyStreamEvent(state: LiveRun, event: unknown): void {
   }
   const entry = {
     id: callId,
-    name: stringOf(object.name) ?? "tool_call",
+    name: toolLabel(object, stringOf(object.name) ?? "tool_call"),
     payload: object,
   };
   const index = state.tools.findIndex((tool) => tool.id === callId);
@@ -1615,8 +1645,27 @@ function notifyLive(state: LiveRun): void {
   }
 }
 
+// Stream events and saved SDK steps describe the same call differently.
+// Preserve the native payload while providing a stable tool name to the host.
+function toolLabel(block: Record<string, unknown>, fallback: string): string {
+  const nested = asObject(block.toolCall ?? block.tool_call ?? block.message ?? block);
+  const key = Object.keys(nested).find(name => name.endsWith("ToolCall"));
+  const call = key ? asObject(nested[key]) : nested;
+  const args = asObject(call.args);
+  const type = key ? key.slice(0, -"ToolCall".length) : stringOf(nested.type) ?? fallback;
+  if (type === "mcp" || fallback === "mcp") {
+    const name = stringOf(args.toolName) ?? stringOf(args.name);
+    if (name) {
+      const prefix = WORK_CONTEXT_MCP_SERVER + "-";
+      return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+    }
+  }
+  return type === "tool_call" || type === "toolCall" ? stringOf(nested.name) ?? fallback : type;
+}
+
 function activityText(block: Record<string, unknown>, type: string): string {
   const nested = asObject(block.message ?? block.thinkingMessage ?? block.thinking ?? block.toolCall ?? block.tool_call);
+  if (type === "toolCall" || type === "tool_call") return toolLabel(block, type);
   return messageText(nested)
     ?? messageText(block)
     ?? stringOf(nested.type)
