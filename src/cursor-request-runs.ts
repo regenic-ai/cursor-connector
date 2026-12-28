@@ -33,7 +33,9 @@ export function markCursorRequestQueued(agentId: string, requestId: string, text
   if (!agent || !request) return;
   const map = readMap();
   const current = map[agent]?.[request];
-  const nextText = text?.trim() || current?.text;
+  const nextText = current?.awaitingFollowUp
+    ? current.text
+    : (text?.trim() || current?.text);
   map[agent] = {
     ...(map[agent] ?? {}),
     [request]: {
@@ -46,7 +48,12 @@ export function markCursorRequestQueued(agentId: string, requestId: string, text
   writeMap(map);
 }
 
-export function bindCursorRequestRun(agentId: string, requestId: string, runId: string): void {
+export function bindCursorRequestRun(
+  agentId: string,
+  requestId: string,
+  runId: string,
+  text?: string,
+): void {
   const agent = agentId.trim();
   const request = requestId.trim();
   const run = runId.trim();
@@ -56,13 +63,14 @@ export function bindCursorRequestRun(agentId: string, requestId: string, runId: 
   const runIds = current?.runIds.includes(run)
     ? current.runIds
     : [...(current?.runIds ?? []), run];
+  const nextText = text?.trim() || current?.text;
   map[agent] = {
     ...(map[agent] ?? {}),
     [request]: {
       runIds,
       queued: false,
       awaitingFollowUp: false,
-      ...(current?.text ? { text: current.text } : {}),
+      ...(nextText ? { text: nextText } : {}),
     },
   };
   writeMap(map);
@@ -131,6 +139,19 @@ export function readCursorRequestBinding(
 export function latestCursorRequestRunId(agentId: string, requestId: string): string | undefined {
   const runIds = readCursorRequestBinding(agentId, requestId)?.runIds ?? [];
   return runIds[runIds.length - 1];
+}
+
+export function cursorRequestAwaitingFollowUp(
+  agentId: string,
+): { requestId: string; text?: string } | undefined {
+  const requests = readMap()[agentId.trim()];
+  if (!requests) return undefined;
+  for (const [requestId, binding] of Object.entries(requests)) {
+    if (binding.awaitingFollowUp) {
+      return { requestId, ...(binding.text ? { text: binding.text } : {}) };
+    }
+  }
+  return undefined;
 }
 
 function mapFile(): string {
