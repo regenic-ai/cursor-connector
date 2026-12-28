@@ -93,6 +93,24 @@ export function listCursorPendingSends(agentId: string): CursorPendingSend[] {
   return [...(readQueue()[agentId.trim()] ?? [])];
 }
 
+export function takeCursorPendingSend(
+  agentId: string,
+  match: (item: CursorPendingSend) => boolean,
+): CursorPendingSend | undefined {
+  const key = agentId.trim();
+  if (!key) return undefined;
+  const queue = readQueue();
+  const items = queue[key];
+  if (!items?.length) return undefined;
+  const index = items.findIndex(match);
+  if (index < 0) return undefined;
+  const [taken] = items.splice(index, 1);
+  if (items.length === 0) delete queue[key];
+  else queue[key] = items;
+  writeQueue(queue);
+  return taken;
+}
+
 function queueFile(): string {
   return fileOverride ?? QUEUE_FILE;
 }

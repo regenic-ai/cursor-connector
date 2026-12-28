@@ -582,4 +582,156 @@ describe("cursor follow-up queue", () => {
     assert.equal(observed?.state, "finished");
     assert.equal(observed?.runId, "run-1");
   });
+
+  it("holds a queued steer until the client-tool result is sent", async () => {
+    const sdk = fakeSdk({
+      hangWait: true,
+      streamImpl: async function* streamImpl(_text, attempt) {
+        if (attempt === 1) {
+          yield {
+            type: "tool_call",
+            call_id: "call-ask",
+            name: "mcp",
+            status: "completed",
+            args: { toolName: "ask_user" },
+          };
+        }
+      },
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "need a decision",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "also check the logs",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-steer",
+    });
+    sdk.releaseWait();
+    await eventually(async () => {
+      const paused = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-tool",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(paused?.state, "queued");
+    });
+    await cursorLocalClient().flushPending({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      cwd: "/tmp/ws",
+    });
+    assert.deepEqual(
+      sdk.sends.map((item) => item.text),
+      ["need a decision"],
+    );
+    assert.deepEqual(
+      listCursorPendingSends(AGENT_ID).map((item) => item.text),
+      ["also check the logs"],
+    );
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "tool result",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-tool",
+    });
+    await eventually(() => {
+      assert.deepEqual(
+        sdk.sends.map((item) => item.text),
+        ["need a decision", "tool result", "also check the logs"],
+      );
+    });
+  });
+
+  it("replays the same request text after the bound run has finished", async () => {
+    const sdk = fakeSdk();
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    const first = await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "handle the ticket",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-same",
+    });
+    await eventually(async () => {
+      const finished = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-same",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(finished?.state, "finished");
+    });
+    const retry = await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "handle the ticket",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-same",
+    });
+    assert.equal(retry.id, first.id);
+    assert.equal(sdk.sends.length, 1);
+  });
+
+  it("does not treat a waiting string in another tool payload as a client-tool pause", async () => {
+    const sdk = fakeSdk({
+      messages: [
+        {
+          type: "user",
+          uuid: "turn-1",
+          agent_id: AGENT_ID,
+          message: {
+            agentConversationTurn: {
+              userMessage: { text: "search the repo" },
+              steps: [
+                {
+                  type: "toolCall",
+                  message: {
+                    type: "glob",
+                    name: "glob",
+                    result: { status: "waiting" },
+                  },
+                },
+                { type: "assistantMessage", message: { text: "found it" } },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    setCursorSdkModuleForTests(sdk);
+    setCursorPendingSendsForTests({});
+    setCursorRequestRunsForTests({});
+    setCursorAgentCwdMapForTests({ [AGENT_ID]: "/tmp/ws" });
+    await cursorLocalClient().send({
+      apiKey: "key-1",
+      agentId: AGENT_ID,
+      text: "search the repo",
+      cwd: "/tmp/ws",
+      idempotencyKey: "prompt-glob",
+    });
+    await eventually(async () => {
+      const finished = await cursorLocalClient().readRequestRun({
+        apiKey: "key-1",
+        agentId: AGENT_ID,
+        requestId: "prompt-glob",
+        cwd: "/tmp/ws",
+      });
+      assert.equal(finished?.state, "finished");
+    });
+  });
 });

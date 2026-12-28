@@ -12,10 +12,12 @@ import {
   listCursorPendingSends,
   prependCursorPendingSend,
   removeCursorPendingRequest,
+  takeCursorPendingSend,
 } from "./cursor-pending-sends";
 import {
   abandonCursorRequestSend,
   bindCursorRequestRun,
+  cursorRequestAwaitingFollowUp,
   latestCursorRequestRunId,
   markCursorRequestAwaitingFollowUp,
   markCursorRequestQueued,
@@ -185,6 +187,9 @@ const sdkCursorLocalClient: CursorLocalClient = {
         markCursorRequestQueued(input.agentId, requestId, input.text);
       }
       try {
+        if (holdForClientToolFollowUp(input)) {
+          return enqueueFollowUp(input);
+        }
         const live = liveRuns.get(input.agentId);
         if (isBusyStatus(live?.status)) {
           return enqueueFollowUp(input);
@@ -640,10 +645,11 @@ async function replayBoundRequest(
   if (!runId || binding?.queued) return undefined;
   const cwd = resolveCursorAgentCwd(input.agentId, input.cwd);
   const native = await readNativeRun(input.agentId, runId, cwd);
-  if (native?.state === "running" || native?.state === "queued") {
-    const boundText = binding?.text ?? liveRuns.get(input.agentId)?.prompt.trim();
-    // The same key with new text is the client-tool follow-up, not a retry.
-    if (!boundText || boundText === text) return { id: runId };
+  const boundText = binding?.text ?? liveRuns.get(input.agentId)?.prompt.trim();
+  // The same key with new text is the client-tool follow-up, not a retry.
+  if (boundText && boundText === text) return { id: runId };
+  if (!boundText && (native?.state === "running" || native?.state === "queued")) {
+    return { id: runId };
   }
   return undefined;
 }
@@ -752,7 +758,7 @@ async function flushOnePendingUnlocked(
   if (isBusyStatus(liveRuns.get(agentId)?.status)) {
     return;
   }
-  const next = dequeueCursorPendingSend(agentId);
+  const next = takeFlushablePendingSend(agentId);
   if (!next) {
     return;
   }
@@ -767,7 +773,7 @@ async function flushOnePendingUnlocked(
     });
     const runId = idOf(run);
     if (next.idempotencyKey?.trim() && runId) {
-      bindCursorRequestRun(agentId, next.idempotencyKey, runId);
+      bindCursorRequestRun(agentId, next.idempotencyKey, runId, next.text);
       noteClientToolPause(agentId, next.idempotencyKey, runId);
     }
   } catch (error) {
@@ -1177,7 +1183,7 @@ async function sendBound(
 ): Promise<{ id: string }> {
   const sent = await sendOnce(input, cwd);
   if (requestId) {
-    bindCursorRequestRun(input.agentId, requestId, sent.id);
+    bindCursorRequestRun(input.agentId, requestId, sent.id, input.text);
     noteClientToolPause(input.agentId, requestId, sent.id);
   }
   return sent;
@@ -1232,9 +1238,7 @@ async function boundTurnUsedClientTool(
 ): Promise<boolean> {
   const messages = mapCursorSdkMessages(await listAgentMessages(agentId, cwd), agentId);
   const turn = turnMessagesForPrompt(messages, prompt);
-  return turn.some((message) =>
-    clientToolNameOf(message.text, message.payload) || payloadHasWaitingStatus(message.payload),
-  );
+  return turn.some((message) => clientToolNameOf(message.text, message.payload));
 }
 
 function turnMessagesForPrompt(
@@ -1277,12 +1281,28 @@ function clientToolNameOf(name: string | undefined, payload: unknown): boolean {
   ].some((candidate) => isCursorClientToolName(candidate));
 }
 
-function payloadHasWaitingStatus(payload: unknown): boolean {
-  try {
-    return /"status"\s*:\s*"waiting"/.test(JSON.stringify(payload));
-  } catch {
-    return false;
-  }
+function holdForClientToolFollowUp(input: CursorLocalSendInput): boolean {
+  const awaiting = cursorRequestAwaitingFollowUp(input.agentId);
+  if (!awaiting) return false;
+  return !isClientToolFollowUp(awaiting, input.idempotencyKey, input.text);
+}
+
+function takeFlushablePendingSend(agentId: string) {
+  const awaiting = cursorRequestAwaitingFollowUp(agentId);
+  if (!awaiting) return dequeueCursorPendingSend(agentId);
+  return takeCursorPendingSend(agentId, (item) =>
+    isClientToolFollowUp(awaiting, item.idempotencyKey, item.text),
+  );
+}
+
+function isClientToolFollowUp(
+  awaiting: { requestId: string; text?: string },
+  requestId: string | undefined,
+  text: string,
+): boolean {
+  if (requestId?.trim() !== awaiting.requestId) return false;
+  const next = text.trim();
+  return Boolean(next) && next !== (awaiting.text ?? "");
 }
 
 async function releaseStuckRun(agentId: string, cwd: string): Promise<void> {
